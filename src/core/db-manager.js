@@ -65,6 +65,14 @@ function _ridSha256(msg) {
 const _ridCache = new Map();
 const _ridKnown = new Set();
 const _legacyRooms = new Set();
+const _legacyIds = new Set();
+const _LEGACY_KEY = 'miut_legacy_rooms';
+const _LEGACY_MAX = 200;
+
+try {
+  const saved = JSON.parse(localStorage.getItem(_LEGACY_KEY) || '[]');
+  if (Array.isArray(saved)) for (const id of saved) if (typeof id === 'string') _legacyIds.add(id);
+} catch {}
 
 function roomHashId(code) {
   const s = String(code);
@@ -83,7 +91,19 @@ function roomHashId(code) {
 function roomDocId(code) {
   const s = String(code);
   if (_ridKnown.has(s) || _legacyRooms.has(s)) return s;
-  return roomHashId(s);
+  const id = roomHashId(s);
+  if (_legacyIds.has(id)) { _legacyRooms.add(s); return s; }
+  return id;
+}
+
+function markLegacy(code) {
+  const s = String(code);
+  _legacyRooms.add(s);
+  const id = roomHashId(s);
+  if (_legacyIds.has(id)) return;
+  _legacyIds.add(id);
+  while (_legacyIds.size > _LEGACY_MAX) _legacyIds.delete(_legacyIds.values().next().value);
+  try { localStorage.setItem(_LEGACY_KEY, JSON.stringify([..._legacyIds])); } catch {}
 }
 
 function installRoomIds(fs) {
@@ -106,7 +126,7 @@ function installRoomIds(fs) {
           let old;
           try { old = await rawDoc(code).get(opts); } catch { return snap; }
           if (!old.exists) return snap;
-          _legacyRooms.add(code);
+          markLegacy(code);
           return old;
         };
         return ref;
@@ -907,7 +927,7 @@ function _onFail(name, err) {
  * unreachable — correctness across devices/members matters more here than
  * shaving off a network round trip, especially right after a migration.
  * ────────────────────────────────────────────────────────────────────── */
-async function _registryCall(body, timeoutMs, signal) {
+async function _registryCall(body, timeoutMs, signal, priority) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs || 2500);
   if (signal) { if (signal.aborted) controller.abort(); else signal.addEventListener('abort', () => controller.abort(), { once: true }); }
@@ -918,6 +938,7 @@ async function _registryCall(body, timeoutMs, signal) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
+      ...(priority ? { priority } : {}),
     });
     if (!res.ok) throw new Error('shard-registry HTTP ' + res.status);
     return await res.json();
@@ -952,10 +973,18 @@ async function _registryLookup(roomCode, opts = {}) {
   if (opts.signal) { if (opts.signal.aborted) controller.abort(); else opts.signal.addEventListener('abort', () => controller.abort(), { once: true }); }
   let data;
   try {
-    const res = await fetch('/api/shard-registry?h=' + h + (opts.fresh ? '&fresh=1' : ''), { credentials: 'same-origin', signal: controller.signal });
+    const res = await fetch('/api/shard-registry?h=' + h + (opts.fresh ? '&fresh=1' : ''), { credentials: 'same-origin', signal: controller.signal, ...(opts.noLegacy ? { priority: 'low' } : {}) });
     if (!res.ok) throw new Error('shard-registry HTTP ' + res.status);
     data = await res.json();
   } finally { clearTimeout(timer); }
+  if (data && data.found === false && data.legacy === true && !opts.noLegacy) {
+    try {
+      const retry = await _registryCall({ action: 'lookup', roomCode }, 2500, opts.signal);
+      if (retry) data = retry;
+    } catch (e) {
+      _dbg('legacy registry lookup failed, keeping the hash-only answer:', e?.message || e);
+    }
+  }
   return data;
 }
 
@@ -1099,7 +1128,7 @@ async function _bindRegistry(roomCode, dbName, attempt) {
  * biases placement away from a shard nothing was ever created on. */
 function _confirmRoomCreated(roomCode, dbName) {
   _expiredRooms.delete(roomCode);
-  _roomHash(roomCode).then(h => _registryCall({ action: 'confirm', codeHash: h, db: dbName }, 4000)).catch(() => {});
+  _roomHash(roomCode).then(h => _registryCall({ action: 'confirm', codeHash: h, db: dbName }, 4000, undefined, 'low')).catch(() => {});
 }
 window.confirmRoomCreated = _confirmRoomCreated;
 

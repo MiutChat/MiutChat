@@ -1866,8 +1866,12 @@ async function checkApprovalAndBoot(_retryCount) {
       return;
     }
 
-    const _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
+    const _wasLegacy = window.__miutIsLegacyRoom?.(state.roomCode) === true;
+    let _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
     const roomSnap = await db.collection('rooms').doc(state.roomCode).get();
+    if (!_wasLegacy && window.__miutIsLegacyRoom?.(state.roomCode) === true) {
+      _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
+    }
     _log('log', `[MIUT checkApprovalAndBoot] room=${state.roomCode} shard=${_dbName} uid=${_resumeUid} — room doc exists=${roomSnap.exists}`);
     if (roomSnap.exists) {
       // Same rule as a manual join: an expired room is deleted, not revived.
@@ -3207,9 +3211,12 @@ function updateOnlineUI() {
 }
 
 export function startChatListeners() {
-  _syncHiddenDocs();
-  _inviteTagOf(state.roomCode).catch(() => {});
   const code = state.roomCode;
+  _runBackground(() => {
+    if (state.roomCode !== code) return;
+    _syncHiddenDocs();
+    _inviteTagOf(code).catch(() => {});
+  });
 
   // Messages — only NEW since history fetch set _lastCachedTs
   if (_unsubMsgs) _unsubMsgs();
@@ -3827,15 +3834,25 @@ const _hiddenDocs = new Set();
 let _hiddenRoom = '';
 let _hiddenObserver = null;
 
-function _applyHiddenDocs() {
+function _hideWrapper(w) {
+  if (!_hiddenDocs.has(w.dataset.docId) || w.dataset.hiddenSafety) return;
+  const bubble = w.querySelector('.msg-bubble');
+  if (!bubble) return;
+  w.dataset.hiddenSafety = '1';
+  bubble.innerHTML = '<span class="msg-deleted-text">Hidden by MiutChat safety</span>';
+}
+
+function _applyHiddenDocs(nodes) {
   if (!_hiddenDocs.size) return;
-  document.querySelectorAll('.msg-wrapper[data-doc-id]').forEach(w => {
-    if (!_hiddenDocs.has(w.dataset.docId) || w.dataset.hiddenSafety) return;
-    const bubble = w.querySelector('.msg-bubble');
-    if (!bubble) return;
-    w.dataset.hiddenSafety = '1';
-    bubble.innerHTML = '<span class="msg-deleted-text">Hidden by MiutChat safety</span>';
-  });
+  if (!nodes) {
+    document.querySelectorAll('.msg-wrapper[data-doc-id]').forEach(_hideWrapper);
+    return;
+  }
+  for (const node of nodes) {
+    if (node.nodeType !== 1) continue;
+    if (node.matches('.msg-wrapper[data-doc-id]')) _hideWrapper(node);
+    else if (node.firstElementChild) node.querySelectorAll('.msg-wrapper[data-doc-id]').forEach(_hideWrapper);
+  }
 }
 
 async function _syncHiddenDocs() {
@@ -3843,11 +3860,14 @@ async function _syncHiddenDocs() {
   if (_hiddenRoom !== state.roomCode) { _hiddenDocs.clear(); _hiddenRoom = state.roomCode; }
   const area = document.getElementById('messages-area');
   if (area && !_hiddenObserver) {
-    _hiddenObserver = new MutationObserver(() => _applyHiddenDocs());
+    _hiddenObserver = new MutationObserver(records => {
+      if (!_hiddenDocs.size) return;
+      for (const record of records) _applyHiddenDocs(record.addedNodes);
+    });
     _hiddenObserver.observe(area, { childList: true, subtree: true });
   }
   try {
-    const r = await fetch('/api/flag?room=' + encodeURIComponent(window.__miutRoomHashId(state.roomCode)), { cache: 'no-store' });
+    const r = await fetch('/api/flag?room=' + encodeURIComponent(window.__miutRoomHashId(state.roomCode)), { cache: 'no-store', priority: 'low' });
     if (!r.ok) return;
     const d = await r.json();
     for (const id of d.hidden || []) _hiddenDocs.add(id);
@@ -5975,20 +5995,25 @@ function copyRoomCode() {
 /* INVITE-TAG-BEGIN */
 const _inviteTagCache = new Map();
 
-async function _inviteTagOf(code) {
+function _inviteTagOf(code) {
   const key = String(code);
-  if (_inviteTagCache.has(key)) return _inviteTagCache.get(key);
-  const enc = new TextEncoder();
-  const material = await crypto.subtle.importKey('raw', enc.encode(key), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('miut-invite-tag-v1'), iterations: 200000 },
-    material, 48
-  );
-  let bin = '';
-  for (const b of new Uint8Array(bits)) bin += String.fromCharCode(b);
-  const tag = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  _inviteTagCache.set(key, tag);
-  return tag;
+  let pending = _inviteTagCache.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const enc = new TextEncoder();
+      const material = await crypto.subtle.importKey('raw', enc.encode(key), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('miut-invite-tag-v1'), iterations: 200000 },
+        material, 48
+      );
+      let bin = '';
+      for (const b of new Uint8Array(bits)) bin += String.fromCharCode(b);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    })();
+    _inviteTagCache.set(key, pending);
+    pending.catch(() => _inviteTagCache.delete(key));
+  }
+  return pending;
 }
 /* INVITE-TAG-END */
 
