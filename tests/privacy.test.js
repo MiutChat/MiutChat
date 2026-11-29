@@ -221,7 +221,8 @@ test('share link uses the hashed tag fragment and the app never puts the code in
   const src = fs.readFileSync(path.join(root, 'src', 'app', 'app.js'), 'utf8');
   assert.ok(src.includes('const url = `${base}#j=${tag}`;'));
   assert.ok(!/#r=\$\{encodeURIComponent\(state\.roomCode\)\}/.test(src));
-  assert.ok(src.includes('id="msa-info"') && src.includes("on('msg-info-close-btn'"));
+  assert.ok(src.includes('<span>Details</span>') && src.includes('_showMsgInfo(_detailsId)'));
+  assert.ok(src.includes("on('msg-info-close-btn'") && src.includes("$('msg-info-modal')"));
 });
 
 function fakeFs(existing) {

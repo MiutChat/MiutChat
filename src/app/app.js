@@ -282,6 +282,9 @@ let _unsubApproval   = null;
 let _isAdmin         = false;
 let _membersCanManage = false;
 let _lastMembersSnap = null;
+let _rawMembersSnap  = null;
+let _presenceTimer   = null;
+const PRESENCE_REFRESH_MS = 60000;
 function _canManage() { return _isAdmin || _membersCanManage; }
 function _refreshManageUI() {
   if (_lastMembersSnap) renderMembers(_lastMembersSnap);
@@ -3070,108 +3073,154 @@ function _updateLoadEarlierBtn() {
   btn.textContent = '↑ Load earlier messages';
 }
 
+/* PRESENCE-BEGIN */
 // A member's raw `online` flag can get stuck `true` after a real tab/browser
-// close — beforeunload's write is a plain async Firestore call with no
-// delivery guarantee on page teardown, so it very often never lands. Every
-// UI surface that shows presence must treat `online` as a claim that needs
-// corroborating with a recent heartbeat (`lastSeen`), not as ground truth on
-// its own — otherwise a member who closed their browser can show "online"
-// indefinitely to everyone else in the room.
-function _isTrulyOnline(uid, m) {
+// close: beforeunload's write is a plain async Firestore call with no delivery
+// guarantee on page teardown. Presence is therefore a claim that needs a recent
+// heartbeat (`lastSeen`) to back it up, and every surface that shows or counts
+// who is online goes through the helpers in this block.
+function _hbMillis(v) {
+  if (!v) return 0;
+  if (typeof v.toMillis === 'function') return v.toMillis();
+  return typeof v === 'number' ? v : 0;
+}
+
+function _isLiveMember(m, uid, myId, now) {
   if (!m || m.online !== true) return false;
-  if (uid === state.me?.id) return true; // our own tab always knows its real state
-  const hb = m.lastSeen?.toMillis ? m.lastSeen.toMillis() : (m.lastSeen || 0);
-  return hb > Date.now() - CONFIG.PRESENCE_STALE_MS;
+  if (uid === myId) return true;
+  return _hbMillis(m.lastSeen) > now - CONFIG.PRESENCE_STALE_MS;
+}
+
+function _liveDocs(snap, myId, now) {
+  return snap.docs.filter(d => _isLiveMember(d.data(), d.id, myId, now));
+}
+
+function _liveSnap(snap, live) {
+  return {
+    docs: live,
+    size: live.length,
+    empty: live.length === 0,
+    metadata: snap.metadata,
+    forEach: fn => live.forEach(fn),
+    docChanges: () => snap.docChanges(),
+  };
+}
+/* PRESENCE-END */
+
+function _isTrulyOnline(uid, m) {
+  return _isLiveMember(m, uid, state.me?.id, Date.now());
+}
+
+async function _liveOthersCount(code, myId) {
+  try {
+    const snap = await Promise.race([
+      db.collection('rooms').doc(code).collection('members').where('online', '==', true).get(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('presence read timeout')), 2500)),
+    ]);
+    return _liveDocs(snap, myId, Date.now()).filter(d => d.id !== myId).length;
+  } catch {
+    return null;
+  }
+}
+
+function _stopPresenceTimer() {
+  if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
+}
+
+function _startPresenceTimer(code) {
+  _stopPresenceTimer();
+  _presenceTimer = setInterval(() => {
+    if (document.hidden || state.roomCode !== code || !_rawMembersSnap) return;
+    _applyPresence(code, _rawMembersSnap, true).catch(() => {});
+  }, PRESENCE_REFRESH_MS);
+}
+
+async function _applyPresence(code, snap, fromTimer) {
+  if (state.roomCode !== code) return;
+  _rawMembersSnap = snap;
+  const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
+  const _realOnlineCount = _liveNow.length;
+  const liveSnap = _liveSnap(snap, _liveNow);
+  const changed = _onlineCount !== _realOnlineCount;
+  _onlineCount = _realOnlineCount;
+
+  if (!fromTimer) {
+    if (_canManage()) {
+      snap.docChanges().forEach(ch => {
+        if (ch.type === 'added') {
+          const d = ch.doc.data();
+          if (!d.approved && ch.doc.id !== state.me?.id) {
+            playSound('receive');
+            toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
+          }
+        }
+      });
+    }
+
+    snap.docChanges().forEach(ch => {
+      if (ch.type !== 'removed') return;
+      const d = ch.doc.data();
+      _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
+        approved: d.approved, isMine: ch.doc.id === state.me?.id,
+        _presenceSettled, _isAdmin, blocked: d.blocked,
+      });
+      if (!_presenceSettled) {
+        _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing)');
+      } else if (!_isAdmin) {
+        _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
+      } else if (ch.doc.id === state.me?.id) {
+        _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
+      } else if (!d.approved) {
+        _log('debug', '[MIUT epoch] skip rotate: departing member was not approved');
+      } else {
+        _log('debug', '[MIUT epoch] rotating now, all conditions met');
+        _autoRotateEpoch('member left').catch(() => {});
+      }
+    });
+  } else if (!changed) {
+    return;
+  }
+
+  updateOnlineUI();
+  _lastMembersSnap = liveSnap;
+  renderMembers(liveSnap);
+
+  if (fromTimer) return;
+
+  // Wipe empty room when last member leaves.
+  // _presenceSettled guards against the very first snapshot firing before the
+  // current user's online:true has propagated: without it, session restore sees
+  // count=0 and wipes a perfectly healthy room. Only members with a fresh
+  // heartbeat count, so a stuck online flag never keeps a dead room alive.
+  if (_presenceSettled && _realOnlineCount === 0 && state.me) {
+    await _handleRoomBecameEmpty(code);
+  } else if (_realOnlineCount > 0 && _roomWasEmpty) {
+    // Someone (re)joined before the empty-room countdown fired: rescue the room
+    // by clearing the pending schedule, otherwise it could be deleted out from
+    // under whoever just came back. Explicit null rather than FieldValue.delete()
+    // keeps the field present for schema consistency; Firestore's `<=` range
+    // queries (like the cleanup cron's) never match null.
+    _roomWasEmpty = false;
+    db.collection('rooms').doc(code).update({
+      emptyAt: null,
+      autoDeleteAt: null,
+    }).catch(() => {});
+  }
+  _presenceSettled = true;
 }
 
 function startPresenceListener() {
   const code = state.roomCode;
-  // Matches the equivalent teardown at line ~3280 (stopChatListeners): a
-  // stale unsubscribe can throw after a connection drop invalidates it, and
-  // without this try/catch that throw aborted startPresenceListener() before
-  // the new listener was ever attached — leaving presence silently dead for
-  // the rest of that session (an undercount, not a double-listen risk).
+  // Matches the equivalent teardown in stopListeners: a stale unsubscribe can
+  // throw after a connection drop invalidates it, and without this try/catch
+  // that throw aborted startPresenceListener() before the new listener was
+  // attached, leaving presence silently dead for the rest of the session.
   if (_unsubMembers) { try { _unsubMembers(); } catch {} }
 
   _unsubMembers = db.collection('rooms').doc(code)
     .collection('members').where('online', '==', true)
-    .onSnapshot(async snap => {
-      _onlineCount = snap.size;
-
-      // Notify admin of new pending users
-      if (_canManage()) {
-        snap.docChanges().forEach(ch => {
-          if (ch.type === 'added') {
-            const d = ch.doc.data();
-            if (!d.approved && ch.doc.id !== state.me?.id) {
-              playSound('receive');
-              toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
-            }
-          }
-        });
-      }
-
-      // Auto-rotate key when an approved member goes offline (forward secrecy).
-      // Deliberately NOT nested inside the `if (_isAdmin)` block above — that
-      // outer gate meant that when _isAdmin was false for any reason, this
-      // whole check (and its diagnostics) never even ran, making a real
-      // failure here indistinguishable from "admin status wasn't detected
-      // yet." Instrumented with console.debug at every branch — if this
-      // stops firing again, check devtools console for exactly which
-      // condition failed rather than guessing blind.
-      snap.docChanges().forEach(ch => {
-        if (ch.type !== 'removed') return;
-        const d = ch.doc.data();
-        _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
-          approved: d.approved, isMine: ch.doc.id === state.me?.id,
-          _presenceSettled, _isAdmin, blocked: d.blocked,
-        });
-        if (!_presenceSettled) {
-          _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing — see startPresenceListener)');
-        } else if (!_isAdmin) {
-          _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
-        } else if (ch.doc.id === state.me?.id) {
-          _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
-        } else if (!d.approved) {
-          _log('debug', '[MIUT epoch] skip rotate: departing member was not approved (or was just blocked, which force-rotates separately)');
-        } else {
-          _log('debug', '[MIUT epoch] rotating now — all conditions met');
-          _autoRotateEpoch('member left').catch(() => {});
-        }
-      });
-
-      updateOnlineUI();   // updateOnlineUI also called inside renderMembers with correct approved count
-      _lastMembersSnap = snap;
-      renderMembers(snap);
-
-      // Wipe empty room when last member leaves.
-      // _presenceSettled guards against the very first snapshot firing before
-      // the current user's online:true has propagated — without it, session
-      // restore sees count=0 and wipes a perfectly healthy room.
-      // Only wipe if NO approved members exist at all (not just online ones)
-      // so offline-but-approved members don't lose their room.
-      // Count truly-online members: online:true AND heartbeat not stale
-      let _realOnlineCount = 0;
-      snap.docs.forEach(d => { if (_isTrulyOnline(d.id, d.data())) _realOnlineCount++; });
-
-      if (_presenceSettled && _realOnlineCount === 0 && state.me) {
-        await _handleRoomBecameEmpty(code);
-      } else if (_realOnlineCount > 0 && _roomWasEmpty) {
-        // Someone (re)joined before the empty-room countdown fired — rescue
-        // the room by clearing the pending schedule, otherwise it could get
-        // deleted out from under whoever just came back.
-        _roomWasEmpty = false;
-        // Explicit null rather than FieldValue.delete() — keeps the field
-        // present for schema consistency across rooms. Firestore's `<=`
-        // range queries (like the cleanup cron's) never match null, so
-        // this is exactly as safe as deleting the field outright.
-        db.collection('rooms').doc(code).update({
-          emptyAt: null,
-          autoDeleteAt: null,
-        }).catch(() => {});
-      }
-      _presenceSettled = true;
-    }, _healListener('presence', () => startPresenceListener(), { quiet: true }));
+    .onSnapshot(snap => _applyPresence(code, snap, false), _healListener('presence', () => startPresenceListener(), { quiet: true }));
+  _startPresenceTimer(code);
 }
 
 /**
@@ -3445,6 +3494,8 @@ function stopListeners() {
   stopChatListeners();
   if (_unsubMembers) { try { _unsubMembers(); } catch {} _unsubMembers = null; }
   if (_unsubRoom)    { try { _unsubRoom();    } catch {} _unsubRoom    = null; }
+  _stopPresenceTimer();
+  _rawMembersSnap = null;
 }
 
 function showTypingUI(typers) {
@@ -6401,7 +6452,10 @@ async function handleLogout() {
   // Note: this only warns about expiry if leaving would empty the room —
   // if others are still online, the room stays alive regardless of the
   // expiry setting (expiry only counts once everyone has left).
-  const _leavingEmptiesRoom = _onlineCount <= 1;
+  const _leavingRoomCode = state.roomCode;
+  const _leavingMe       = state.me;
+  const _othersLive = _leavingRoomCode && _leavingMe ? await _liveOthersCount(_leavingRoomCode, _leavingMe.id) : null;
+  const _leavingEmptiesRoom = _othersLive === null ? _onlineCount <= 1 : _othersLive === 0;
   let _rejoinNote;
   if (!_leavingEmptiesRoom) {
     _rejoinNote = 'You can rejoin using the room code — others are still in the room, so it stays open.';
@@ -6417,8 +6471,6 @@ async function handleLogout() {
 
   // Snapshot everything the background cleanup below will need — state.*
   // gets cleared in the next few lines so the UI can close instantly.
-  const _leavingRoomCode = state.roomCode;
-  const _leavingMe       = state.me;
   const _wasAdmin        = state.me?.role === 'admin';
 
   clearMyTyping();

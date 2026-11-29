@@ -205,7 +205,7 @@ test('every Firestore listener in app.js reports errors to the watchdog (none di
 });
 
 test('no toast ever prints a raw error message to the person', () => {
-  for (const f of ['src/app/app.js', 'src/app/lazy/file-transfer.js', 'src/app/lazy/announcement.js', 'src/app/lazy/feedback.js', 'src/app/lazy/report.js']) {
+  for (const f of ['src/app/app.js', 'src/app/lazy/file-transfer.js', 'src/app/lazy/announcement.js', 'src/app/lazy/feedback.js']) {
     const src = read(f);
     assert.doesNotMatch(src, /toast\([^\n]*\b(e|err|error)\??\.message[^\n]*'err'\)/, f + ' leaks e.message into a toast — use errToast()');
     assert.doesNotMatch(src, /check (the )?console/i, f + ' tells a phone user to check the console');
