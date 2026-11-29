@@ -1250,6 +1250,31 @@ async function getDb(roomCode) {
     _roomDbCache.delete(roomCode);  // stale — re-probe
   }
 
+  /* Speculative shard sign-in — fired in PARALLEL with the registry lookup
+   * below, not after it. Without this, every cold getDb() call is three
+   * FULL network round trips back to back: registry lookup, THEN (once the
+   * caller has a dbName) anonymous sign-in, THEN the room-doc read. But the
+   * registry's answer for any room this device has dealt with before is
+   * overwhelmingly likely to just confirm the existing persisted binding —
+   * rooms are placed on a shard once and effectively never move — so there
+   * is no real reason sign-in has to wait for the registry round trip to
+   * finish before it can start. This guesses the shard the exact same way
+   * warmJoin() does (persisted binding for THIS room first, since that's
+   * more specific than "whichever shard this device used last") and starts
+   * _ensureShardAuth on it immediately; ensureShardAuth() below is what
+   * lets app.js's own ensureAuth() pick up that same in-flight/completed
+   * sign-in instead of starting a second, redundant one. If the registry
+   * ends up naming a DIFFERENT shard (an actual migration, or a room this
+   * device has never resolved before), this guess simply goes unused —
+   * never consulted, never awaited — so a wrong guess costs one harmless
+   * extra sign-in call, not any added latency. */
+  try {
+    const _guess = _getPersistedBinding(roomCode)?.db
+      || (() => { try { return localStorage.getItem(_LAST_SHARD_KEY); } catch { return null; } })();
+    const _guessCfg = _guess && _ACTIVE_DBS.find(d => d.name === _guess && _healthy(d.name));
+    if (_guessCfg) { _initDb(_guessCfg); _ensureShardAuth(_guessCfg).catch(() => {}); }
+  } catch {}
+
   /* Authoritative source of truth: the server-side shard registry. This is
    * what lets adding shard N+1 in the Cloudflare dashboard start taking
    * NEW rooms immediately (load-aware placement lives server-side), and
@@ -1611,6 +1636,26 @@ window.reportDbError = function (roomCode, dbName, err) {
 /** Which shard is roomCode currently resolved to, for error-reporting call sites. */
 window.getCurrentDbName = function (roomCode) {
   return _roomDbCache.get(roomCode) || null;
+};
+/**
+ * Single shared entry point for "is this shard signed in yet", by dbName
+ * string (app.js doesn't have access to this file's _ACTIVE_DBS config
+ * objects, so it can't call _ensureShardAuth(cfg) directly). Before this
+ * existed, app.js's own ensureAuth() ran a completely separate
+ * onAuthStateChanged/signInAnonymously sequence with its own promise cache
+ * — any sign-in already started here (warmJoin, prefetchRoom, getDb's own
+ * speculative guess above) was invisible to it, so a sign-in kicked off
+ * speculatively while still in flight could race a second, redundant
+ * signInAnonymously() call from app.js landing on the SAME shard a moment
+ * later. Routing ensureAuth() through this one cache instead removes that
+ * race entirely and is what makes the speculative warm-ups above actually
+ * save a round trip instead of just adding a wasted one alongside the real
+ * one app.js was going to make anyway.
+ */
+window.ensureShardAuth = function (dbName) {
+  const cfg = _ACTIVE_DBS.find(d => d.name === dbName);
+  if (!cfg) return Promise.reject(new Error(`ensureShardAuth: unknown or inactive shard "${dbName}"`));
+  return _ensureShardAuth(cfg);
 };
 /**
  * True if `err` is Firestore's daily-quota-exhaustion error specifically

@@ -139,19 +139,31 @@ export async function ensureAuth(dbName) {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) await new Promise(r => setTimeout(r, 900 * Math.pow(2, attempt - 1)));
       try {
-        const uid = await new Promise((resolve, reject) => {
-          try {
-            const authApp  = firebase.app(key);
-            const authInst = firebase.auth(authApp);
-            const unsub = authInst.onAuthStateChanged(user => {
-              unsub();
-              if (user) { resolve(user.uid); return; }
-              authInst.signInAnonymously()
-                .then(cred => resolve(cred.user.uid))
-                .catch(reject);
-            }, reject);
-          } catch (err) { reject(err); }
-        });
+        // Delegates the actual sign-in to db-manager.js's single shared
+        // cache (window.ensureShardAuth) instead of running an independent
+        // onAuthStateChanged/signInAnonymously sequence here. db-manager.js
+        // may already have a sign-in for this exact shard in flight or
+        // done — from warmJoin() on focus, prefetchRoom() while the user
+        // was still typing the code, or getDb()'s own speculative guess —
+        // and this is what lets that work actually get reused here instead
+        // of silently racing a second signInAnonymously() call against the
+        // same shard. Falls back to the original direct sequence only if
+        // db-manager.js hasn't loaded ensureShardAuth for some reason.
+        const uid = typeof window.ensureShardAuth === 'function'
+          ? await window.ensureShardAuth(key)
+          : await new Promise((resolve, reject) => {
+              try {
+                const authApp  = firebase.app(key);
+                const authInst = firebase.auth(authApp);
+                const unsub = authInst.onAuthStateChanged(user => {
+                  unsub();
+                  if (user) { resolve(user.uid); return; }
+                  authInst.signInAnonymously()
+                    .then(cred => resolve(cred.user.uid))
+                    .catch(reject);
+                }, reject);
+              } catch (err) { reject(err); }
+            });
         _log('log', `[MIUT ensureAuth] ${key} → signed in as ${uid} (attempt ${attempt + 1})`);
         return uid;
       } catch (err) {
@@ -6221,10 +6233,15 @@ function cancelInvite() {
   showScreen('join-screen');
 }
 
-let _invPfT = 0;
+let _invPfT = 0, _invPfPasted = false;
+// Called from the 'paste' binding below — a pasted invite/room code arrives
+// whole in one 'input' event, so there's no "still typing" to debounce for;
+// see the matching comment on input-room-code's own paste handling.
+function _markInviteCodePasted() { _invPfPasted = true; }
 function checkInviteCode(el) {
   clearTimeout(_invPfT); window.cancelPrefetch?.();
-  { const v = el.value; _invPfT = setTimeout(() => window.prefetchRoom?.(v), 450); }
+  const wasPaste = _invPfPasted; _invPfPasted = false;
+  { const v = el.value; _invPfT = setTimeout(() => window.prefetchRoom?.(v), wasPaste ? 0 : 450); }
   const btn = $('invite-join-btn');
   const err = $('invite-error'); if (err) err.textContent = '';
   const code = el.value.trim();
@@ -7030,9 +7047,22 @@ function _wireAllHandlers() {
   // ── Enter room: Enter key ─────────────────────────────────────────────────────
   on('input-room-code', 'keydown', e => { if (e.key === 'Enter') handleEnter(); });
   // Typing-time prefetch: warm one sign-in on focus (no room data involved); look up the exact code once typing pauses.
-  { let _pfT = 0;
+  { let _pfT = 0, _pfPasted = false;
     on('input-room-code', 'focus', () => window.warmJoin?.());
-    on('input-room-code', 'input', e => { clearTimeout(_pfT); window.cancelPrefetch?.(); const v = e.target.value; _pfT = setTimeout(() => window.prefetchRoom?.(v), 450); });
+    // A paste delivers the whole code in one 'input' event — there's no
+    // "still typing" ambiguity to wait out, so debouncing it the same
+    // 450ms as normal keystrokes just adds latency for zero benefit. This
+    // is the single most common way a room code actually reaches this
+    // field (copied from a share sheet or another chat), and it's exactly
+    // the case where someone pastes and taps Join right away — leaving
+    // the prefetch no time to even start under the old flat debounce.
+    on('input-room-code', 'paste', () => { _pfPasted = true; });
+    on('input-room-code', 'input', e => {
+      clearTimeout(_pfT); window.cancelPrefetch?.();
+      const v = e.target.value;
+      const wasPaste = _pfPasted; _pfPasted = false;
+      _pfT = setTimeout(() => window.prefetchRoom?.(v), wasPaste ? 0 : 450);
+    });
   }
 
   // ── Waiting screen ────────────────────────────────────────────────────────────
@@ -7040,6 +7070,7 @@ function _wireAllHandlers() {
 
   // ── Invite screen ─────────────────────────────────────────────────────────────
   on('invite-code-input', 'input',   e => checkInviteCode(e.target));
+  on('invite-code-input', 'paste',   () => _markInviteCodePasted());
   on('invite-code-input', 'keydown', e => { if (e.key === 'Enter') joinFromInvite(); });
   on('invite-vis-btn',    'click',   () => toggleVis('invite-code-input', 'invite-vis-btn'));
   on('invite-join-btn',   'click',   () => joinFromInvite());
