@@ -53,6 +53,7 @@ const PRECACHE_REQUIRED = [
 
 // Silently skipped if missing.
 const PRECACHE_OPTIONAL = [
+  BASE + 'self-heal.min.js',
   BASE + 'offline.html',
   BASE + 'icons/icon-192.png',
   BASE + 'icons/icon-512.png',

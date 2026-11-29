@@ -775,7 +775,28 @@ const _ERROR_MAP = {
  * Returns { title, detail, icon, type } for any Firebase or JS error.
  * Always returns something human-readable — never exposes raw SDK messages.
  */
-function _classifyError(e) {
+// Icon per MiutHeal category (keys of _TOAST_ICONS).
+const _HEAL_ICON = { network: 'net', server: 'net', transient: 'clock', quota: 'warn', auth: 'key', permission: 'lock',
+  setup: 'warn', storage: 'warn', size: 'warn', input: 'warn', notfound: 'warn', load: 'warn', bug: 'warn', unknown: 'warn' };
+
+function _classifyError(e, ctx) {
+  const H = window.MiutHeal;
+  if (H) {
+    const i = H.classify(e, ctx);
+    return {
+      title:  i.title,
+      detail: i.detail + (i.steps && i.steps[0] ? ' ' + i.steps[0] : ''),
+      icon:   _HEAL_ICON[i.type] || 'warn',
+      type:   i.type,
+      retry:  !!i.retry,
+      auto:   i.auto || null,
+    };
+  }
+  return _classifyErrorLegacy(e);
+}
+
+// Only used if self-heal.min.js itself failed to load (e.g. blocked).
+function _classifyErrorLegacy(e) {
   if (!e) return { title: 'Something went wrong', detail: 'Try again.', icon: 'warn', type: 'unknown' };
 
   // Firebase SDK errors have e.code like 'firestore/unavailable'
@@ -801,6 +822,54 @@ function _classifyError(e) {
   const hint = e?.code ? ' [' + e.code + ']' : (e?.message ? ' [' + String(e.message).slice(0, 60) + ']' : '');
   return { title: 'Connection error', detail: 'Check your connection and try again.' + hint, icon: 'net', type: 'unknown' };
 }
+
+/* ── Self-healing glue (see src/core/self-heal.js) ────────────────────────── */
+
+// A Firestore listener that errors is DEAD: the chat silently stops updating.
+// Every onSnapshot error callback goes through here so it re-subscribes with
+// backoff (re-authing first when the token expired) instead of failing quietly.
+function _healListener(name, restart, opts) {
+  const H = window.MiutHeal;
+  if (!H) return () => {};
+  const code = state.roomCode;
+  return H.listenerErrorHandler(name, () => {
+    if (!state.me || state.roomCode !== code || !db) return;   // left the room meanwhile
+    return restart();
+  }, Object.assign({ isActive: () => !!state.me && state.roomCode === code }, opts));
+}
+
+// After the join/create form shows its inline error, quietly run the matching
+// automatic fix (refresh session / reconnect / wait for network) and tell the
+// person when it is safe to tap again — instead of leaving them guessing.
+function _healInBackground(errEl, autoKey, context) {
+  const H = window.MiutHeal;
+  if (!H || !errEl || !['reauth', 'reconnect', 'waitOnline'].includes(autoKey)) return;
+  const shown = errEl.textContent;
+  H.fix[autoKey]().then(ok => {
+    if (!ok || errEl.textContent !== shown) return;          // failed, or a newer message replaced ours
+    errEl.className = 'error-msg';
+    errEl.textContent = autoKey === 'waitOnline'
+      ? 'You\u2019re back online \u2014 tap the button again.'
+      : 'Connection refreshed \u2014 tap the button again.';
+  }).catch(() => {});
+}
+
+(function _registerSelfHealHooks() {
+  const H = window.MiutHeal;
+  if (!H) return;
+  // Used by the "softreset" auto-fix when the same internal glitch keeps recurring.
+  H.register('restartListeners', () => {
+    if (!state.me || !state.roomCode || !db) return;
+    stopChatListeners(); startChatListeners(); startPresenceListener(); startRoomListener();
+  });
+  // Connection came back: send whatever failed while offline (one at a time per message).
+  H.register('online', () => {
+    document.querySelectorAll('.msg-wrapper.send-failed').forEach(w => {
+      const id = w.dataset.docId;
+      if (id && _pendingMsgPayloads.has(id) && !_sendAutoPending.has(id)) _retrySendFailed(id);
+    });
+  });
+})();
 
 // ─── Persistent Rate Limiter ─────────────────────────────────────────────────
 const WRONG_CODE_LIMIT = 3; // 3 attempts before 30-second lockout
@@ -1986,7 +2055,7 @@ function startApprovalListener() {
         sendSys(`${state.me.name} joined the room`).catch(() => {});
         bootApp();
       }
-    }, () => {});
+    }, _healListener('approval', () => startApprovalListener()));
 }
 
 let _blockHandled = false;
@@ -2046,7 +2115,7 @@ async function approveUser(uid, name) {
     // joined".
     _notifyRoomEvent('member-joined', { senderId: uid, senderName: name });
     toast(`${name} approved ✓`, 'They can now read and send messages.', 'ok');
-  } catch(e) { toast('Approval failed', e.message, 'err'); }
+  } catch(e) { errToast('Couldn\u2019t approve that member', e); }
 }
 
 async function declineUser(uid, name) {
@@ -2058,7 +2127,7 @@ async function declineUser(uid, name) {
       .collection('members').doc(uid)
       .update({ online: false, declined: true });
     toast(`${name} was declined`, '', 'err');
-  } catch(e) { toast('Decline failed', e.message, 'err'); }
+  } catch(e) { errToast('Couldn\u2019t decline that request', e); }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2089,7 +2158,7 @@ async function promoteToAdmin(uid, name) {
       .update({ role: 'admin' });
     await sendSys(`${name} was promoted to admin`);
     toast(`${name} is now Admin`, '', 'star');
-  } catch(e) { toast('Promotion failed', e.message, 'err'); }
+  } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
 }
 
 /**
@@ -2115,7 +2184,7 @@ async function demoteMember(uid, name) {
       .update({ role: 'member' });
     await sendSys(`${name} was demoted to member`);
     toast(`${name} is now a member`, '', 'ok');
-  } catch (e) { toast('Demotion failed', e.message, 'err'); }
+  } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
 }
 
 /**
@@ -2152,7 +2221,7 @@ async function blockMember(uid, name) {
     // security action; it shouldn't be left to chance.
     await _autoRotateEpoch('member blocked');
     toast(`${name} blocked`, 'They can no longer rejoin this room.', 'trash');
-  } catch (e) { toast('Block failed', e.message, 'err'); }
+  } catch (e) { errToast('Couldn\u2019t block that member', e); }
 }
 
 /**
@@ -2351,7 +2420,7 @@ function startRoomListener() {
         const rTtlEl = $('room-ttl-sublabel');
         if (rTtlEl) rTtlEl.textContent = _fmtRoomExpirySentence(_roomExpiryMs);
       }
-    }, () => {});
+    }, _healListener('room', () => startRoomListener()));
 }
 
 // ─── Silent auto epoch rotation (admin only) ─────────────────────────────────
@@ -2708,7 +2777,7 @@ async function setRoomTtl(ms) {
       ms ? 'Old messages will fade from view automatically.' : 'Messages stay until the room closes.',
       ms ? 'clock' : '∞'
     );
-  } catch (e) { toast('Failed to set expiry', e.message, 'err'); }
+  } catch (e) { errToast('Couldn\u2019t change the expiry', e); }
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2756,7 +2825,7 @@ async function setRoomExpiry(ms) {
       ms === -1 ? 'This room will never auto-delete.' : 'Takes effect next time the room is empty.',
       ms === -1 ? '∞' : 'clock'
     );
-  } catch (e) { toast('Failed to set room expiry', e.message, 'err'); }
+  } catch (e) { errToast('Couldn\u2019t change the room expiry', e); }
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2789,7 +2858,7 @@ async function _autoRotateEpoch(reason) {
     // silently rejected. If you see this warning, check that your rules
     // allow epoch updates for any member whose role == 'admin', not just
     // request.auth.uid == resource.data.creatorId.
-    toast('Key rotation failed', 'Encryption key did not auto-rotate — check console for details.', 'err');
+    errToast('Key wasn\u2019t rotated this time', e, { kind: 'rotate', hint: 'Your chat is still encrypted with the current key \u2014 an admin can rotate it from the room settings.' });
   }
 }
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2808,7 +2877,7 @@ async function rotateKey() {
     _roomEpoch = newEpoch;
     await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`);
     toast('Key rotated', `Epoch ${newEpoch} now active`, 'key');
-  } catch(e) { toast('Rotation failed', e.message, 'err'); }
+  } catch(e) { errToast('Couldn\u2019t rotate the key', e); }
 }
 async function loadCachedMessages() {
   const code = state.roomCode;
@@ -3090,7 +3159,7 @@ function startPresenceListener() {
         }).catch(() => {});
       }
       _presenceSettled = true;
-    }, () => {});
+    }, _healListener('presence', () => startPresenceListener(), { quiet: true }));
 }
 
 /**
@@ -3326,7 +3395,7 @@ export function startChatListeners() {
         setTimeout(_markVisibleAsRead, 300);
       }
     })();
-  }, () => {});
+  }, _healListener('messages', () => { stopChatListeners(); startChatListeners(); }));
   // Typing
   if (_unsubTyping) _unsubTyping();
   _unsubTyping = db.collection('rooms').doc(code).collection('typing')
@@ -3338,7 +3407,7 @@ export function startChatListeners() {
         if (now - (d.ts || 0) < CONFIG.TYPING_EXPIRE_MS) typers.push(d.name || 'Someone');
       });
       showTypingUI(typers);
-    }, () => {});
+    }, _healListener('typing', () => { stopChatListeners(); startChatListeners(); }, { quiet: true }));
 
   updateOnlineUI();
 
@@ -3695,7 +3764,19 @@ async function _checkRoomExpiry(code, db, knownSnap) {
 
 /** _ping — anonymous event counter, fire-and-forget. `n` > 1 reports a batch of events in one request.
  *  `dims` are low-cardinality labels (e.g. { ttl: 'm5' }); the server only accepts values from fixed lists. */
-function _ping() {}
+function _ping(event, n, dims) {
+  try {
+    const body = { e: event };
+    if (n > 1) body.n = n;
+    if (dims) body.d = dims;
+    fetch('/api/analytics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {}
+}
 /** Public wrapper so the lazy modules (file-transfer, feedback) can report events too. */
 export function track(event, n, dims) { _ping(event, n, dims); }
 
@@ -4295,6 +4376,30 @@ function _handleSendFailure(localId, roomCode, e) {
   _markMessageFailed(localId);
   const _dbName = window.getCurrentDbName?.(roomCode);
   if (_dbName) window.reportDbError?.(roomCode, _dbName, e); // no-op unless e is quota-shaped
+  const _H = window.MiutHeal;
+  _H?.handle(e, { kind: 'send', silent: true }); // diagnostics only — no UI from this call
+  // Transient failure (dropped connection, timeout, expired token…): send again on
+  // our own — wait for the network, back off, never twice at once — and stay quiet.
+  // The person sees the normal "sending" state; only a persistent failure surfaces.
+  const _info = _H?.classify(e, { kind: 'send' });
+  const _n = (_sendAutoRetries.get(localId) || 0) + 1;
+  _sendAutoRetries.set(localId, _n);
+  if (_info?.retry && _n <= _SEND_AUTO_RETRY_MAX && _pendingMsgPayloads.has(localId) && !_sendAutoPending.has(localId)
+      && !(window.isQuotaError?.(e) || e?.code === 'resource-exhausted')) {
+    _sendAutoPending.add(localId);
+    (async () => {
+      try {
+        if (_info.auto === 'reauth') await _H.fix.reauth();
+        if (navigator.onLine === false) await _H.waitForOnline(120000);
+        else await _H.sleep(_H.backoff(_n, 1200, 10000));
+        const wrap = document.querySelector(`.msg-wrapper[data-doc-id="${CSS.escape(localId)}"]`);
+        // still failed + still pending ⇒ nobody (manual tap, reconcile, delete) handled it meanwhile
+        if (wrap && wrap.classList.contains('send-failed') && _pendingMsgPayloads.has(localId)) _retrySendFailed(localId);
+      } finally { _sendAutoPending.delete(localId); }
+    })();
+    return;
+  }
+  _sendAutoRetries.delete(localId);
   if (window.isQuotaError?.(e) || e?.code === 'resource-exhausted') {
     toast(
       'This room hit today\'s limit',
@@ -4302,10 +4407,13 @@ function _handleSendFailure(localId, roomCode, e) {
       'warn'
     );
   } else {
-    toast('Send failed', e.message, 'err');
+    errToast('Message not sent', e, { kind: 'send', hint: 'Tap the message to try again.' });
   }
 }
 
+const _SEND_AUTO_RETRY_MAX = 4;
+const _sendAutoRetries = new Map();  // localId → automatic attempts so far
+const _sendAutoPending = new Set();  // localIds with an auto-retry already scheduled
 const _pendingMsgPayloads = new Map(); // localId → full msgData, kept only until reconciled (for tap-to-retry)
 // ts_client → localId. Lets the live listener recognize a race where its own
 // 'added' event for this doc arrives before the add() promise resolves, so it
@@ -4339,10 +4447,13 @@ function _markMessageFailed(localId) {
   if (statusEl) {
     statusEl.outerHTML = '<span class="msg-status msg-status-failed" title="Not sent — tap to retry">!</span>';
   }
-  const bubble = wrap.querySelector('.msg-bubble');
-  const retry = () => _retrySendFailed(localId);
-  bubble?.addEventListener('click', retry, { once: true });
-  wrap.querySelector('.msg-status-failed')?.addEventListener('click', retry, { once: true });
+  // Bind tap-to-retry ONCE per bubble. This function runs again after every failed
+  // (auto-)retry; re-binding each time stacked handlers, so one tap fired several sends.
+  if (wrap.dataset.retryBound) return;
+  wrap.dataset.retryBound = '1';
+  const retry = () => { if (wrap.classList.contains('send-failed')) _retrySendFailed(localId); };
+  wrap.querySelector('.msg-bubble')?.addEventListener('click', retry);
+  wrap.addEventListener('click', ev => { if (ev.target.closest?.('.msg-status-failed')) retry(); });
 }
 
 /** _retrySendFailed — re-attempts sending a failed optimistic message
@@ -4360,6 +4471,7 @@ function _retrySendFailed(localId) {
   db.collection('rooms').doc(state.roomCode).collection('messages').add(msgData)
     .then(ref => {
       _pendingMsgPayloads.delete(localId);
+      _sendAutoRetries.delete(localId);
       _pendingByTs.delete(msgData.ts);
       _reconcileSentMessage(localId, ref.id, msgData);
     })
@@ -5807,7 +5919,7 @@ async function submitEdit() {
       enc: _eenc, edited: true, editedAt: ts_now(), sig: _esig, ts: _ets,
     });
   } catch(e) {
-    toast('Edit failed — your text is restored, try again', e.message, 'err');
+    errToast('Edit failed — your text is restored', e, { hint: 'Try again.' });
     startEdit(docId, _editText, _wrap, _ts); // put the person right back where they were, text intact
   }
 }
@@ -6201,8 +6313,8 @@ async function joinFromInvite() {
       }
     }
   } catch(e) {
-    const { title, detail, icon } = _classifyError(e);
-    if (err) err.textContent = `${icon} ${title} — ${detail}`;
+    const { title, detail } = _classifyError(e, { kind: 'enter' });
+    if (err) err.textContent = `${title} — ${detail}`;
     if (btn) { btn.disabled = false; btn.querySelector('span').textContent = 'JOIN ROOM'; }
   }
 }
@@ -6482,7 +6594,10 @@ async function togglePushNotifications() {
         // Shows the real Firestore error code/message (e.g.
         // "permission-denied") instead of a guess, so whatever's actually
         // wrong is visible right on the phone without needing devtools.
-        toast('Couldn’t save', detail || 'The server rejected the subscription — see console for details', 'err');
+        // `detail` carries the raw server code for maintainers — classify it so the
+        // person sees what it means and what to do, not "permission-denied".
+        const _pi = window.MiutHeal?.classify({ message: detail || '' }, { kind: 'push' });
+        toast('Couldn’t turn on notifications', _pi ? _pi.detail : 'The server couldn’t save your notification setup. Try again in a moment.', 'err');
       }
     } else {
       state.prefs.pushEnabled = true;
@@ -6597,7 +6712,7 @@ function showSmartError(e, context) {
     _log('error', `[MIUT access] showSmartError context=${context} room=${_roomForLog} shard=${_dbForLog} uid=${state.me?.id || '(none)'} code=${e?.code || '(none)'} message=${e?.message || String(e)}`);
     if (e?.stack) _log('debug', '[MIUT access] stack:', e.stack);
   } catch {}
-  const { title, detail, icon, type } = _classifyError(e);
+  const { title, detail, icon, type, retry: _retryable, auto: _autoFix } = _classifyError(e, { kind: context });
   // Build error with SVG icon in a span
   const _errSvg = _toastIcon(icon);
   const errEl2 = $('join-error');
@@ -6606,11 +6721,12 @@ function showSmartError(e, context) {
     errEl2.className = 'error-msg' + (type ? ' error-' + type : '');
     errEl2.style.animation = 'none';
     requestAnimationFrame(() => { errEl2.style.animation = 'shake .3s ease'; });
+    _healInBackground(errEl2, _autoFix, context);
     return;
   }
   showError(title + ' — ' + detail, type);
-  // For network errors, inject a Retry button below the error message
-  if (type === 'network' || type === 'auth') {
+  // For anything a retry can plausibly fix, inject a Retry button below the error message
+  if (_retryable || type === 'network' || type === 'auth') {
     const errEl = $('join-error');
     if (errEl) {
       const retryFn = context === 'create' ? handleCreate : handleEnter;
@@ -6627,8 +6743,20 @@ function showSmartError(e, context) {
 function setLoading(btn, on, label) {
   if (!btn) return;
   const span = btn.querySelector('span');
-  if (on)  { if (span) { btn.dataset.orig = span.textContent; span.textContent = label; } btn.disabled = true; }
-  else     { if (span && btn.dataset.orig) span.textContent = btn.dataset.orig; btn.disabled = false; }
+  clearTimeout(btn._healT1); clearTimeout(btn._healT2);
+  if (on)  {
+    if (span) { btn.dataset.orig = span.textContent; span.textContent = label; } btn.disabled = true;
+    // Watchdog: a promise that never settles used to leave this button on
+    // "Creating…/Connecting…" forever. Say so honestly at 25 s, unlock at 40 s.
+    btn.dataset.healSince = String(Date.now());
+    btn._healT1 = setTimeout(() => {
+      if (btn.disabled) window.MiutHeal?.handle({ code: 'heal/timeout', message: 'timed out' }, { kind: 'wait', dedupeMs: 60000 });
+    }, 25000);
+    btn._healT2 = setTimeout(() => {
+      if (btn.disabled && btn.dataset.healSince) window.MiutHeal?.unstickUI();
+    }, 40000);
+  }
+  else     { if (span && btn.dataset.orig) span.textContent = btn.dataset.orig; btn.disabled = false; delete btn.dataset.healSince; }
 }
 
 function setupClipboardPaste() {
@@ -6786,8 +6914,28 @@ export function toast(title, msg, icon='dot') {
       ${msg ? `<div class="toast-msg">${esc(msg)}</div>` : ''}
     </div><div class="toast-bar"></div>`;
   el.addEventListener('click', () => rmToast(el));
-  c.appendChild(el); setTimeout(() => rmToast(el), 4500);
+  // Longer messages (friendly errors explain what to do) get proportionally more time.
+  c.appendChild(el); setTimeout(() => rmToast(el), Math.min(12000, Math.max(4500, 2500 + (msg ? String(msg).length * 45 : 0))));
   return el;
+}
+
+/** errToast — the ONLY way to toast a caught error. Never prints raw SDK/JS text
+ * (e.g. "Missing or insufficient permissions."): shows a plain-language
+ * explanation + the first thing to try, and quietly starts any automatic fix
+ * (session refresh, reconnect) so the person's next attempt works. */
+export function errToast(title, e, ctx) {
+  const H = window.MiutHeal;
+  const custom = e && typeof e.userMessage === 'string' ? e.userMessage : '';   // errors we wrote ourselves are already friendly
+  if (H) {
+    const info = H.classify(e, ctx);
+    H.handle(e, Object.assign({}, ctx, { silent: true }));                    // diagnostics only
+    const step = (ctx && ctx.hint) || (info.steps && info.steps[0]) || '';
+    toast(title, custom || (info.detail + (step ? ' ' + step : '')), 'err');
+    if (info.auto === 'reauth' || info.auto === 'reconnect') H.fix[info.auto]();
+    return info;
+  }
+  toast(title, custom || 'Something interrupted that. Please try again.', 'err');
+  return null;
 }
 function rmToast(el) {
   if (!el.parentNode) return;

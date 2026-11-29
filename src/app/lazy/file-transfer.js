@@ -24,7 +24,7 @@
 //   group that's timed out.
 
 import {
-  CONFIG, state, db, toast, scrollBottom, renderMsg, signMsg, ts_now, _log,
+  CONFIG, state, db, toast, errToast, scrollBottom, renderMsg, signMsg, ts_now, _log,
   esc, playSound, _testCompression, _b64uDec, idbGetBlob, idbSetBlob,
   showScrollFab, _placeMsg, _notifyRoomOfNewMessage, track,
   _roomEpoch, _roomSalt, setRoomSalt, _lazyDataMap, _lruMap,
@@ -324,7 +324,8 @@ export async function handleFileAttach(e) {
       } catch (chunkErr) {
         _log('warn', `[MIUT upload] chunked upload failed after ${chunksSent}/${parts.length} parts for group ${groupId} — cleaning up orphaned chunks:`, chunkErr?.message || chunkErr);
         await Promise.all(writtenRefs.map(ref => ref.delete().catch(() => {})));
-        throw new Error(`Only ${chunksSent} of ${parts.length} parts uploaded before the connection dropped — the partial upload was cleaned up. Try again.`);
+        const _msg = `Only ${chunksSent} of ${parts.length} parts uploaded before the connection dropped — the partial upload was cleaned up. Try again.`;
+        throw Object.assign(new Error(_msg), { userMessage: _msg }); // already friendly — errToast shows it as written
       }
     }
     playSound('send');
@@ -339,7 +340,7 @@ export async function handleFileAttach(e) {
     }
   } catch (err) {
     if (_optimisticEl) { _optimisticEl.remove(); }
-    toast('Upload failed', err.message || 'Check your connection', 'err');
+    errToast('Upload failed', err, { kind: 'upload' });
   }
 }
 

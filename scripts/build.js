@@ -171,6 +171,7 @@ const JS_JOBS = [
   ['security.js',            'security.min.js',            'es2020'],
   ['screen-guard.js',        'screen-guard.min.js',        'es2020'],
   ['screen-transition.js',   'screen-transition.min.js',   'es2020'],
+  ['self-heal.js',           'self-heal.min.js',           'es2020'],
 ];
 const APP_CHUNKS = [];
 {
@@ -317,7 +318,7 @@ log('HASH', 'SRI sha256');
 const SRI_FILES = [
   'app.min.js','db-manager.min.js','sw-bridge.min.js','placeholder-rotator.min.js',
   'style.min.css','crypto-engine.min.js','crypto-bridge.min.js',
-  'crypto-worker.min.js','security.min.js',
+  'crypto-worker.min.js','security.min.js','self-heal.min.js',
 ];
 for (const f of SRI_FILES) {
   const fp = DIST+'/'+f;
