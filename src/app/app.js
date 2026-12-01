@@ -1164,9 +1164,45 @@ const SPLASH_MIN_MS = 800;
 // already finished one way or another, and it's also why no caller needs to
 // carefully clear every pending timer on every one of checkApprovalAndBoot's
 // many return paths: a stale timer firing after the fact simply does nothing.
+// ─── Rotating splash taglines ───────────────────────────────────────────────
+// Idle flavor text shown on the same line real boot status takes over the
+// moment there's something real to report (see _setSplashStatus, which
+// permanently stops this rotator the first time it's called). On a fresh
+// visit — where _setSplashStatus/_splashStep never run at all, see above —
+// this is the only thing that line ever shows, so without it the splash
+// would go back to one fixed sentence sitting static for SPLASH_MIN_MS.
+const SPLASH_TAGLINES = [
+  'Digital footprint? We believe in digital ghosts.',
+  'Nothing lingers here but the conversation.',
+  'Messages that know when to leave.',
+  'Encrypted end to end, forgotten on schedule.',
+  'Say it, mean it, let it vanish.',
+];
+let _taglineTimer = null, _taglineIdx = 0;
+function _startTaglineRotator() {
+  clearInterval(_taglineTimer);
+  const el = $('splash');
+  if (!el) return;
+  _taglineTimer = setInterval(() => {
+    if (!el.classList.contains('active')) { _stopTaglineRotator(); return; }
+    const sub = el.querySelector('.splash-sub');
+    if (!sub) return;
+    _taglineIdx = (_taglineIdx + 1) % SPLASH_TAGLINES.length;
+    sub.style.opacity = '0';
+    setTimeout(() => {
+      sub.textContent   = SPLASH_TAGLINES[_taglineIdx];
+      sub.style.opacity = '1';
+    }, 240);
+  }, 2200);
+}
+function _stopTaglineRotator() {
+  if (_taglineTimer) { clearInterval(_taglineTimer); _taglineTimer = null; }
+}
+
 function _setSplashStatus(text) {
   const el = $('splash');
   if (!el || !el.classList.contains('active')) return;
+  _stopTaglineRotator(); // real progress permanently takes over from here
   const sub = el.querySelector('.splash-sub');
   if (sub) sub.textContent = text;
 }
@@ -1201,6 +1237,7 @@ function _splashStep(fast, slow, afterMs = 3500) {
 window.addEventListener('DOMContentLoaded', () => {
   _wireAllHandlers();
   _wireEntropyListeners();
+  _startTaglineRotator();
   // Warm up Anonymous Auth immediately so it's ready when user clicks Enter/Create.
   getUID().catch(() => {});
 
@@ -2230,7 +2267,7 @@ async function promoteToAdmin(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'admin' });
-    await sendSys(`${name} was promoted to admin`);
+    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true });
     _logModeration('promoted', uid, name);
     toast(`${name} is now Admin`, '', 'star');
   } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
@@ -2257,7 +2294,7 @@ async function demoteMember(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'member' });
-    await sendSys(`${name} was demoted to member`);
+    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true });
     _logModeration('demoted', uid, name);
     toast(`${name} is now a member`, '', 'ok');
   } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
@@ -2289,7 +2326,7 @@ async function blockMember(uid, name) {
     await roomRef.collection('members').doc(uid).update({
       online: false, approved: false, blocked: true,
     }).catch(() => {}); // best-effort — the block list above is what actually matters for re-entry
-    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`);
+    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true });
     // Force-rotate now rather than waiting for the reactive "member left"
     // trigger — that path depends on a live presence listener noticing the
     // departure, which (per a real bug already fixed once) doesn't
@@ -4211,6 +4248,37 @@ function closeAuditLog() {
   if (overlay) overlay.style.display = 'none';
 }
 
+// ─── Themed pill selects ──────────────────────────────────────────────────────
+// Replaces a plain <select>'s own popup (the one piece of UI the OS still
+// renders in its own, non-themed style) with the same pill-row component
+// the create-room TTL picker already used. The <select> stays in the DOM,
+// invisible, purely so every existing `on('…-select','change',…)` listener
+// keeps working untouched — clicking a pill just sets its value and fires
+// a real 'change' event.
+function _wirePillSelect(selectId) {
+  const sel = $(selectId);
+  const row = document.querySelector(`.ttl-selector[data-for="${selectId}"]`);
+  if (!sel || !row) return;
+  row.querySelectorAll('.ttl-opt').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (sel.value === btn.dataset.ttl) return;
+      sel.value = btn.dataset.ttl;
+      row.querySelectorAll('.ttl-opt').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+}
+// Keeps the pill row in sync whenever code sets sel.value directly
+// (programmatically, not via a click) — setting .value alone doesn't fire
+// 'change' and wouldn't otherwise move the active pill.
+function _syncPillSelect(selectId) {
+  const sel = $(selectId);
+  const row = document.querySelector(`.ttl-selector[data-for="${selectId}"]`);
+  if (!sel || !row) return;
+  row.querySelectorAll('.ttl-opt').forEach(b => b.classList.toggle('active', b.dataset.ttl === sel.value));
+}
+
 const _AUDIT_ACTION_TEXT = {
   blocked:     name => `blocked ${name}`,
   declined:    name => `declined ${name}'s join request`,
@@ -4238,13 +4306,21 @@ async function openAuditLog() {
   if (snap.empty) { emptyEl.style.display = ''; return; }
   rowsEl.innerHTML = snap.docs.map(d => {
     const e = d.data();
-    const describe = _AUDIT_ACTION_TEXT[e.action] || (() => e.action || 'unknown action');
-    const text = describe(esc(e.targetName || 'a member'));
     const when = _createdMs(e) ? new Date(_createdMs(e)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
-    const actor = esc(e.actorName || 'Someone');
+    // 'note' entries (room created, joined/rejoined/left, key rotations,
+    // management-mode changes, …) already carry the full sentence — it
+    // names the actor itself (sendSys's callers write "${name} joined the
+    // room", etc.), so it's shown as-is rather than re-prefixed with the
+    // actor name the way the structured moderation actions below are.
+    const line = e.action === 'note'
+      ? esc(e.text || '')
+      : (() => {
+          const describe = _AUDIT_ACTION_TEXT[e.action] || (() => e.action || 'unknown action');
+          return `<strong>${esc(e.actorName || 'Someone')}</strong> ${describe(esc(e.targetName || 'a member'))}`;
+        })();
     return `<div class="mi-reader">
       <span class="mi-reader-avatar" style="background:${avatarColor(e.actorName || '?')}">${esc(initials(e.actorName || '?'))}</span>
-      <span class="mi-reader-name"><strong>${actor}</strong> ${text}</span>
+      <span class="mi-reader-name">${line}</span>
       <span class="mi-reader-time">${esc(when)}</span>
     </div>`;
   }).join('');
@@ -4680,7 +4756,7 @@ function _retrySendFailed(localId) {
     })
     .catch(e => _handleSendFailure(localId, state.roomCode, e));
 }
-async function sendSys(text, roomCodeOverride, meOverride) {
+async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
   // Optional overrides let callers running after global `state` has been
   // cleared (e.g. background leave-room cleanup) still send correctly —
   // see handleLogout / _handoffAdminRole.
@@ -4697,6 +4773,24 @@ async function sendSys(text, roomCodeOverride, meOverride) {
     createdAt: ts_now(),
     ts:        _sts,
   }).catch(() => {});
+
+  // Also mirror this notice into the durable audit log (see _logModeration
+  // below), so room history — created, joined, rejoined, left, key
+  // rotations, management-mode changes, … — survives the room's normal
+  // message TTL/expiry sweep instead of vanishing along with the chat
+  // bubble above, which is just as ephemeral as any other message. Skipped
+  // when the caller already writes its own richer, structured entry right
+  // after calling sendSys (promote/demote/block all do) so the same event
+  // doesn't show up twice in the log.
+  if (!opts.skipAuditLog) {
+    db.collection('rooms').doc(_roomCode).collection('auditLog').add({
+      action:    'note',
+      actorUid:  _me.id,
+      actorName: _me.name || '',
+      text,
+      createdAt: ts_now(),
+    }).catch(() => {});
+  }
 }
 
 // ─── Moderation audit log ────────────────────────────────────────────────────
@@ -6842,6 +6936,7 @@ function openSettings() {
       const opts = [...sel.options].map(o => +o.value);
       const best = opts.reduce((a, b) => Math.abs(b - _roomTtlMs) < Math.abs(a - _roomTtlMs) ? b : a, 0);
       sel.value = String(best);
+      _syncPillSelect('ttl-select');
     }
     const ttlEl = $('ttl-display'); if (ttlEl) ttlEl.textContent = _fmtTtl(_roomTtlMs);
   }
@@ -6849,7 +6944,7 @@ function openSettings() {
   if (roomTtlRow) {
     roomTtlRow.style.display = _canManage() ? 'flex' : 'none';
     const rSel = $('room-ttl-select');
-    if (rSel) rSel.value = String(_roomExpiryMs);
+    if (rSel) { rSel.value = String(_roomExpiryMs); _syncPillSelect('room-ttl-select'); }
     const rTtlEl = $('room-ttl-sublabel'); if (rTtlEl) rTtlEl.textContent = _fmtRoomExpirySentence(_roomExpiryMs);
   }
   const epochEl = $('epoch-display');
@@ -7474,7 +7569,7 @@ function _wireAllHandlers() {
   on('poll-add-option-btn', 'click', () => _pollAddOption());
   on('poll-send-btn', 'click', () => sendPoll());
   document.addEventListener('click', e => {
-    if (!e.target.closest('.attach-wrap')) closeAttachTabs();
+    if (e.target.id === 'attach-scrim' || !e.target.closest('.attach-wrap')) closeAttachTabs();
   });
 
   // ── File inputs ───────────────────────────────────────────────────────────────
@@ -7518,6 +7613,8 @@ function _wireAllHandlers() {
   on('members-manage-toggle', 'change', () => toggleMembersManage());
   on('ttl-select',      'change', e => setRoomTtl(+e.target.value));
   on('room-ttl-select', 'change', e => setRoomExpiry(+e.target.value));
+  _wirePillSelect('ttl-select');
+  _wirePillSelect('room-ttl-select');
 
   const rotateBtn = document.querySelector('#rotate-key-row .btn-rotate-key');
   if (rotateBtn) rotateBtn.addEventListener('click', () => { rotateKey(); closeSettings(); });
@@ -7582,11 +7679,13 @@ function toggleAttachTabs() {
   if (!tabs) return;
   const opening = !tabs.classList.contains('open');
   tabs.classList.toggle('open', opening);
+  document.getElementById('attach-scrim')?.classList.toggle('open', opening);
   btn?.setAttribute('aria-expanded', opening ? 'true' : 'false');
 }
 
 function closeAttachTabs() {
   document.getElementById('attach-tabs')?.classList.remove('open');
+  document.getElementById('attach-scrim')?.classList.remove('open');
   document.getElementById('attach-btn')?.setAttribute('aria-expanded', 'false');
 }
 

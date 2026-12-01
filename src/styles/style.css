@@ -390,6 +390,15 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-swipe-wrapper{position:relative;display:flex;align-items:center;width:100%}
 .msg-wrapper.sent .msg-swipe-wrapper{justify-content:flex-end}
 .msg-wrapper.received .msg-swipe-wrapper{justify-content:flex-start}
+/* Swipe-to-reply reveal icon — taken out of flex flow (absolute, anchored
+   to the swipe-wrapper itself) so it never occupies layout space or shows
+   up as a permanent extra arrow next to every bubble. It only becomes
+   visible while addSwipeReply() is actively dragging a text bubble (it
+   drives this element's inline opacity frame-by-frame), and sits behind
+   the bubble (lower z-index) so the drag motion looks like it's uncovering
+   the icon rather than the icon floating on top of the message. */
+.msg-reply-indicator{position:absolute;top:50%;right:6px;transform:translateY(-50%);opacity:0;pointer-events:none;z-index:0;display:flex;align-items:center;justify-content:center}
+.msg-bubble-wrap{position:relative;z-index:1}
 .msg-bubble-wrap{display:flex;align-items:flex-end;gap:7px;max-width:74%}
 .msg-wrapper.sent .msg-bubble-wrap{flex-direction:row-reverse}
 .msg-wrapper.received .msg-bubble-wrap{flex-direction:row}
@@ -587,10 +596,17 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .attach-btn{color:var(--text2);flex-shrink:0;margin-bottom:1px;transition:color var(--fast) ease,transform var(--fast) var(--spring)}
 .attach-wrap{position:relative;flex-shrink:0}
 .attach-btn[aria-expanded="true"]{color:var(--teal);transform:rotate(45deg)}
-.attach-tabs{position:absolute;bottom:calc(100% + 10px);left:0;display:flex;flex-wrap:wrap;gap:6px;max-width:min(272px,calc(100vw - 28px));background:var(--glass2);border:1px solid var(--border);border-radius:18px;padding:8px;box-shadow:var(--sh-glass);opacity:0;transform:scale(.85) translateY(10px);transform-origin:bottom left;pointer-events:none;transition:opacity .16s ease,transform .18s var(--spring);backdrop-filter:blur(16px) saturate(1.4);-webkit-backdrop-filter:blur(16px) saturate(1.4);z-index:60;contain:layout style paint}
+/* Solid (not glassmorphic) card: with chat content scrolling behind the
+   input area, a translucent blurred panel still let bubbles bleed through
+   enough to make the icons/labels hard to read at a glance. A near-opaque
+   themed surface plus a dim scrim behind it (added in the HTML/JS as
+   .attach-scrim) reads as a clear, deliberate menu instead. */
+.attach-tabs{position:absolute;bottom:calc(100% + 10px);left:0;display:grid;grid-template-columns:repeat(3,1fr);gap:6px;width:max-content;max-width:min(252px,calc(100vw - 28px));background:var(--bg2);border:1px solid var(--border);border-radius:18px;padding:10px;box-shadow:var(--sh-glass),0 10px 34px rgba(0,0,0,.4);opacity:0;transform:scale(.85) translateY(10px);transform-origin:bottom left;pointer-events:none;transition:opacity .16s ease,transform .18s var(--spring);z-index:60;contain:layout style paint}
 .attach-tabs.open{opacity:1;transform:scale(1) translateY(0);pointer-events:auto}
-.attach-tab{display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 12px;border-radius:13px;background:transparent;border:none;color:var(--text2);font-family:var(--fui);font-size:.56rem;font-weight:700;letter-spacing:.8px;white-space:nowrap;transition:background var(--fast) ease,color var(--fast) ease,transform var(--fast) var(--spring)}
-.attach-tab:hover{background:var(--teal-dim);color:var(--teal)}
+.attach-scrim{position:fixed;inset:0;background:rgba(2,6,6,.45);opacity:0;pointer-events:none;transition:opacity .16s ease;z-index:55}
+.attach-scrim.open{opacity:1;pointer-events:auto}
+.attach-tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;padding:12px 6px;border-radius:13px;background:var(--bg3);border:1px solid var(--border2);color:var(--text2);font-family:var(--fui);font-size:.56rem;font-weight:700;letter-spacing:.8px;white-space:nowrap;transition:background var(--fast) ease,color var(--fast) ease,border-color var(--fast) ease,transform var(--fast) var(--spring)}
+.attach-tab:hover,.attach-tab:active{background:var(--teal-dim);color:var(--teal);border-color:var(--teal-b)}
 .attach-btn:hover{color:var(--teal);transform:scale(1.12) rotate(12deg)}
 .msg-input-wrap{flex:1}
 .msg-input-wrap textarea{width:100%;padding:10px 16px;background:var(--surf);border:1.5px solid var(--border);border-radius:22px;outline:none;color:var(--text);font-family:var(--fmono);font-size:.87rem;line-height:1.55;max-height:120px;overflow-y:auto;letter-spacing:.1px;transition:border-color var(--fast) ease,box-shadow var(--fast) ease,background var(--fast) ease}
@@ -659,11 +675,25 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-poll-opt{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;margin-bottom:6px;border-radius:12px;border:1px solid var(--border);background:var(--bg3);cursor:pointer;overflow:hidden;font-size:.76rem}
 .msg-poll-opt:last-child{margin-bottom:0}
 .msg-poll-opt-fill{position:absolute;inset:0;background:var(--teal-dim);width:0%;transition:width .35s ease;z-index:0}
-.msg-poll-opt-label,.msg-poll-opt-pct{position:relative;z-index:1}
+/* The option tile's background is always the fixed dark --bg3 regardless
+   of whether the poll bubble itself is the bright "sent" gradient or the
+   dark "received" fill, so the label/percent need their own fixed,
+   always-readable color instead of inheriting the bubble's text color
+   (which is dark-on-purpose for the bright sent bubble, and unreadable on
+   this darker tile sitting inside it). */
+.msg-poll-opt-label{position:relative;z-index:1;color:var(--text)}
+.msg-poll-opt-pct{position:relative;z-index:1;color:var(--teal);font-weight:700;flex-shrink:0}
 .msg-poll-opt.voted{border-color:var(--teal-b)}
-.msg-poll-total{font-size:.6rem;color:var(--text2);margin-top:6px;letter-spacing:.5px}
+.msg-poll-total{font-size:.6rem;color:inherit;opacity:.65;margin-top:6px;letter-spacing:.5px}
 .ttl-select{background:var(--surf2);color:var(--text);border:1px solid var(--teal-b);border-radius:var(--r);padding:6px 12px;font-family:var(--fmono);font-size:.72rem;cursor:pointer;outline:none;transition:border-color var(--fast) ease,box-shadow var(--fast) ease}
 .ttl-select:focus{border-color:var(--teal);box-shadow:0 0 0 2px var(--teal-glow)}
+/* The settings-panel expiry pickers used to be a plain <select>, which pops
+   the OS's own list UI (light on most Android/iOS browsers, breaking the
+   whole theme for that one moment). They're now pill rows — the same
+   .ttl-opt component the create-room TTL picker already used — with the
+   <select> kept in the DOM only so existing change-listeners keep working
+   untouched; it's never shown. */
+.visually-hidden-select{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 
 /* ── Post-leave feedback modal ─────────────────────────────────────────── */
 .feedback-modal{max-width:380px}

@@ -463,6 +463,7 @@
                   stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
         </button>
+        <div class="attach-scrim" id="attach-scrim"></div>
         <div class="attach-tabs" id="attach-tabs">
           <button class="attach-tab" id="attach-camera" title="Camera">
             <svg viewBox="0 0 24 24" fill="none" width="20" height="20">
@@ -658,13 +659,20 @@
           <label>MESSAGE EXPIRY</label>
           <span class="setting-sublabel">Auto-vanish after: <strong id="ttl-display">Off</strong></span>
         </div>
-        <select id="ttl-select" class="ttl-select">
+        <select id="ttl-select" class="visually-hidden-select" aria-hidden="true" tabindex="-1">
           <option value="0">Off</option>
           <option value="30000">30s</option>
           <option value="300000">5 min</option>
           <option value="3600000">1 hour</option>
           <option value="86400000" selected>24 hours</option>
         </select>
+        <div class="ttl-selector" data-for="ttl-select">
+          <button class="ttl-opt" type="button" data-ttl="0">Off</button>
+          <button class="ttl-opt" type="button" data-ttl="30000">30s</button>
+          <button class="ttl-opt" type="button" data-ttl="300000">5 min</button>
+          <button class="ttl-opt" type="button" data-ttl="3600000">1 hour</button>
+          <button class="ttl-opt active" type="button" data-ttl="86400000">24 hours</button>
+        </div>
       </div>
 
       <div id="room-ttl-row" class="setting-item" style="display:none">
@@ -672,7 +680,7 @@
           <label>ROOM EXPIRY</label>
           <span class="setting-sublabel" id="room-ttl-sublabel">Auto-deletes 5 min after everyone leaves</span>
         </div>
-        <select id="room-ttl-select" class="ttl-select">
+        <select id="room-ttl-select" class="visually-hidden-select" aria-hidden="true" tabindex="-1">
           <option value="0">Instant</option>
           <option value="300000" selected>5 min</option>
           <option value="1800000">30 min</option>
@@ -680,6 +688,14 @@
           <option value="86400000">24 hours</option>
           <option value="604800000">7 days</option>
         </select>
+        <div class="ttl-selector" data-for="room-ttl-select">
+          <button class="ttl-opt" type="button" data-ttl="0">Instant</button>
+          <button class="ttl-opt active" type="button" data-ttl="300000">5 min</button>
+          <button class="ttl-opt" type="button" data-ttl="1800000">30 min</button>
+          <button class="ttl-opt" type="button" data-ttl="3600000">1 hour</button>
+          <button class="ttl-opt" type="button" data-ttl="86400000">24 hours</button>
+          <button class="ttl-opt" type="button" data-ttl="604800000">7 days</button>
+        </div>
       </div>
 
       <button class="btn-join small" style="margin-top:16px">

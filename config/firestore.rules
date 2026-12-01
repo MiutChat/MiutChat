@@ -342,15 +342,37 @@ service cloud.firestore {
       match /auditLog/{entryId} {
         allow read: if isRoomManager(roomCode);
 
-        allow create: if isRoomManager(roomCode)
-          && request.resource.data.keys().hasOnly(['action','actorUid','actorName','targetUid','targetName','createdAt'])
-          && request.resource.data.actorUid == request.auth.uid
-          && request.resource.data.action in ['blocked','declined','promoted','demoted','msg_deleted']
-          && request.resource.data.actorName is string
-          && request.resource.data.actorName.size() <= 100
-          && (request.resource.data.targetUid   == null || (request.resource.data.targetUid   is string && request.resource.data.targetUid.size()   <= 200))
-          && (request.resource.data.targetName  == null || (request.resource.data.targetName  is string && request.resource.data.targetName.size()  <= 100))
-          && request.resource.data.createdAt == request.time;
+        allow create: if request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && (
+            // Structured moderation actions — manager-only, unchanged from
+            // before (an admin/manager acting on another member).
+            (
+              isRoomManager(roomCode)
+              && request.resource.data.keys().hasOnly(['action','actorUid','actorName','targetUid','targetName','createdAt'])
+              && request.resource.data.action in ['blocked','declined','promoted','demoted','msg_deleted']
+              && request.resource.data.actorName is string
+              && request.resource.data.actorName.size() <= 100
+              && (request.resource.data.targetUid   == null || (request.resource.data.targetUid   is string && request.resource.data.targetUid.size()   <= 200))
+              && (request.resource.data.targetName  == null || (request.resource.data.targetName  is string && request.resource.data.targetName.size()  <= 100))
+            )
+            ||
+            // Generic system notice (room created, joined/rejoined/left,
+            // key rotated, management mode toggled, …) — the same text
+            // sendSys() broadcasts to the room as an ephemeral chat
+            // message, mirrored here so it survives message expiry. Any
+            // approved member may write one, but only describing their own
+            // action — never a target, never someone else's name.
+            (
+              isApprovedMember(roomCode)
+              && request.resource.data.keys().hasOnly(['action','actorUid','actorName','text','createdAt'])
+              && request.resource.data.action == 'note'
+              && request.resource.data.actorName is string
+              && request.resource.data.actorName.size() <= 100
+              && request.resource.data.text is string
+              && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 300
+            )
+          );
 
         allow update: if false;
         // Matches members/typing's delete rule — an admin manually wiping a
