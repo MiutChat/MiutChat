@@ -344,6 +344,134 @@ export async function handleFileAttach(e) {
   }
 }
 
+// ─── Voice notes ────────────────────────────────────────────────────────────
+// Deliberately reuses the exact same pipeline as handleFileAttach's non-
+// image path — same encBytes() (AES-GCM, epoch-keyed), same chunking into
+// `messages` docs, same room — rather than a separate upload endpoint/bucket.
+// That's what keeps this "cheap": no new storage product to pay for, and
+// the recording itself is capped client-side (app.js's mic button enforces
+// MAX_VOICE_SEC) so a single note can't blow past CONFIG.MAX_FILE_BYTES and
+// force an expensive multi-chunk write. `compress: false` because the
+// MediaRecorder output (Opus/AAC) is already compressed — running deflate
+// over already-compressed audio wastes CPU for near-zero size reduction,
+// same reasoning as the existing image/video skip just below it.
+export async function sendVoiceNote(blob, durationSec) {
+  if (!blob || !state.roomCode) return;
+  if (blob.size > CONFIG.MAX_FILE_BYTES) { toast('Voice note too large', 'Try a shorter recording', 'err'); return; }
+  const ext  = blob.type.includes('mp4') ? 'm4a' : 'webm';
+  const file = new File([blob], `voice.${ext}`, { type: blob.type || 'audio/webm' });
+  toast('Encrypting…', 'Voice note', 'dot');
+  try {
+    const encrypted = await encBytes(file, state.roomCode, { compress: false });
+    const totalSize = encrypted.length;
+    const base = {
+      mime: file.type, fileName: file.name, fileSize: file.size,
+      durationSec: Math.round(durationSec) || 0,
+      senderId: state.me.id, senderName: state.me.name, senderColor: state.me.color,
+    };
+    if (totalSize <= CONFIG.CHUNK_BYTES) {
+      const fts  = Date.now();
+      const fsig = await signMsg(state.me.id, fts, encrypted.slice(0, 64));
+      await db.collection('rooms').doc(state.roomCode).collection('messages').add({
+        ...base, type: 'voice', encData: encrypted, chunks: 1, chunkOf: 1,
+        sig: fsig, ts: fts, createdAt: ts_now(),
+      });
+    } else {
+      const parts = [];
+      for (let i = 0; i < totalSize; i += CONFIG.CHUNK_BYTES) parts.push(encrypted.slice(i, i + CONFIG.CHUNK_BYTES));
+      const groupId = 'grp_' + state.me.id.slice(0, 8) + '_' + Date.now() + '_' +
+        Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(36)).join('').slice(0, 8);
+      const now = Date.now();
+      const writtenRefs = [];
+      let chunksSent = 0;
+      try {
+        for (let b = 0; b < parts.length; b += 4) {
+          const refs = await Promise.all(parts.slice(b, b + 4).map((part, li) => {
+            const idx = b + li;
+            return db.collection('rooms').doc(state.roomCode).collection('messages').add({
+              ...base, type: idx === 0 ? 'voice' : 'chunk', encData: part,
+              groupId, chunkIdx: idx, chunkOf: parts.length,
+              createdAt: ts_now(), ts: idx === 0 ? now : Date.now(),
+            });
+          }));
+          writtenRefs.push(...refs);
+          chunksSent += refs.length;
+        }
+      } catch (chunkErr) {
+        await Promise.all(writtenRefs.map(ref => ref.delete().catch(() => {})));
+        const _msg = `Only ${chunksSent} of ${parts.length} parts uploaded before the connection dropped — the partial voice note was cleaned up. Try again.`;
+        throw Object.assign(new Error(_msg), { userMessage: _msg });
+      }
+    }
+    playSound('send');
+    _notifyRoomOfNewMessage();
+    track('file_sent', 1, { ft: 'voice' });
+    toast('Sent!', 'Voice note', 'ok');
+  } catch (err) {
+    errToast('Voice note failed to send', err, { kind: 'upload' });
+  }
+}
+
+// ─── Sketch messages ────────────────────────────────────────────────────────
+// Same reasoning as sendVoiceNote() just above: reuse the existing encrypted
+// chunked-message pipeline instead of a dedicated upload path. A canvas
+// doodle's PNG export is small (simple line art, limited colors), so this
+// virtually always takes the single-write branch below, never the chunked one.
+export async function sendSketch(blob) {
+  if (!blob || !state.roomCode) return;
+  const file = new File([blob], 'sketch.png', { type: 'image/png' });
+  try {
+    // compress:false — PNG is already compressed; deflating it again just
+    // burns CPU for no size win, same as the voice-note/video skip above.
+    const encrypted = await encBytes(file, state.roomCode, { compress: false });
+    const totalSize = encrypted.length;
+    const base = {
+      mime: file.type, fileName: file.name, fileSize: file.size,
+      senderId: state.me.id, senderName: state.me.name, senderColor: state.me.color,
+    };
+    if (totalSize <= CONFIG.CHUNK_BYTES) {
+      const fts = Date.now();
+      await db.collection('rooms').doc(state.roomCode).collection('messages').add({
+        ...base, type: 'sketch', encData: encrypted, chunks: 1, chunkOf: 1,
+        ts: fts, createdAt: ts_now(),
+      });
+    } else {
+      // A sketch this large is unusual — fall back to the same chunking
+      // handleFileAttach uses for any oversized file.
+      const parts = [];
+      for (let i = 0; i < totalSize; i += CONFIG.CHUNK_BYTES) parts.push(encrypted.slice(i, i + CONFIG.CHUNK_BYTES));
+      const groupId = 'grp_' + state.me.id.slice(0, 8) + '_' + Date.now() + '_' +
+        Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(36)).join('').slice(0, 8);
+      const now = Date.now();
+      const writtenRefs = [];
+      let chunksSent = 0;
+      try {
+        for (let b = 0; b < parts.length; b += 4) {
+          const refs = await Promise.all(parts.slice(b, b + 4).map((part, li) => {
+            const idx = b + li;
+            return db.collection('rooms').doc(state.roomCode).collection('messages').add({
+              ...base, type: idx === 0 ? 'sketch' : 'chunk', encData: part,
+              groupId, chunkIdx: idx, chunkOf: parts.length,
+              createdAt: ts_now(), ts: idx === 0 ? now : Date.now(),
+            });
+          }));
+          writtenRefs.push(...refs);
+          chunksSent += refs.length;
+        }
+      } catch (chunkErr) {
+        await Promise.all(writtenRefs.map(ref => ref.delete().catch(() => {})));
+        const _msg = `Only ${chunksSent} of ${parts.length} parts uploaded before the connection dropped — the sketch was cleaned up. Try again.`;
+        throw Object.assign(new Error(_msg), { userMessage: _msg });
+      }
+    }
+    playSound('send');
+    _notifyRoomOfNewMessage();
+    track('file_sent', 1, { ft: 'sketch' });
+  } catch (err) {
+    errToast('Sketch failed to send', err, { kind: 'upload' });
+  }
+}
+
 function _groupMissing(g) {
   const out = [];
   for (let i = 0; i < g.total; i++) if (g.parts[i] === undefined) out.push(i);
@@ -577,7 +705,7 @@ export function closeMediaViewer() {
   const img = document.getElementById('mv-img');   if (img) img.src = '';
 }
 
-export async function decryptAndShow(encData, mime, type, fileName, domId) {
+export async function decryptAndShow(encData, mime, type, fileName, domId, extra = {}) {
   if (!encData || (Array.isArray(encData) && !encData.length)) {
     _log('warn', '[MIUT media] decryptAndShow called with empty/missing encData — nothing to decrypt:', domId, { type, fileName });
     const el0 = document.getElementById(domId);
@@ -640,7 +768,7 @@ export async function decryptAndShow(encData, mime, type, fileName, domId) {
     return;
   }
 
-  if (type === 'image') {
+  if (type === 'image' || type === 'sketch') {
     const img = document.createElement('img');
     const hint = document.createElement('div');
     hint.className = 'media-tap-hint'; hint.textContent = 'Tap to expand';
@@ -679,6 +807,18 @@ export async function decryptAndShow(encData, mime, type, fileName, domId) {
     thumb.addEventListener('click', () => openViewer('video', url));
     el.innerHTML = ''; el.appendChild(thumb);
     el.classList.remove('loading');
+  } else if (type === 'voice') {
+    // Native <audio> rather than a hand-rolled waveform player — far less
+    // code, and it already gives scrubbing/volume/playback-rate for free on
+    // every platform. CSS (see msg-voice-wrap) just slims down the default
+    // chrome enough to sit comfortably inside a chat bubble.
+    const d = Number(extra.durationSec) || 0;
+    const mm = Math.floor(d / 60), ss = String(Math.floor(d % 60)).padStart(2, '0');
+    el.outerHTML = `<div class="msg-voice-wrap" id="${domId}">
+      <svg class="msg-voice-icon" viewBox="0 0 20 20" fill="none" width="16" height="16"><path d="M10 2.5a3 3 0 00-3 3v5a3 3 0 006 0v-5a3 3 0 00-3-3z" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 10a4.5 4.5 0 009 0M10 14.5V17" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      <audio controls preload="metadata" src="${esc(url)}"></audio>
+      ${d ? `<span class="msg-voice-dur">${mm}:${ss}</span>` : ''}
+    </div>`;
   } else {
     el.outerHTML = `<a class="msg-file" href="${esc(url)}" download="${esc(fileName || 'file')}" target="_blank" rel="noopener">
       <div class="file-icon"><svg viewBox="0 0 20 20" fill="none" width="22" height="22">

@@ -101,6 +101,7 @@ export const CONFIG = {
   IDB_NAME:           'miut-v1',
   IDB_VER:            2,
   EDIT_WINDOW_MS:     2 * 60 * 1000,
+  MAX_VOICE_SEC:      180,  // hard cap on a single recording — keeps a voice note comfortably inside MAX_FILE_BYTES/a handful of chunks instead of relying on that check to catch it after the fact
 };
 let _authReady = null;               // legacy — kept only for the pre-warm call below
 const _authReadyByDb = new Map();    // dbName → Promise<uid> — auth is PER FIREBASE PROJECT
@@ -282,9 +283,6 @@ let _unsubApproval   = null;
 let _isAdmin         = false;
 let _membersCanManage = false;
 let _lastMembersSnap = null;
-let _rawMembersSnap  = null;
-let _presenceTimer   = null;
-const PRESENCE_REFRESH_MS = 60000;
 function _canManage() { return _isAdmin || _membersCanManage; }
 function _refreshManageUI() {
   if (_lastMembersSnap) renderMembers(_lastMembersSnap);
@@ -432,6 +430,11 @@ async function clearCacheForRoom(room) {
 
 export let _roomEpoch   = 0;
 export let _roomSalt    = /** @type {string|null} */ (null); // null = legacy deterministic salt
+// Separate from _roomEpoch (encryption key rotation) — this one versions the
+// invite-link tag (see _inviteTagOf/rotateInviteLink). Rotating it makes
+// every previously-shared "#j=" link stop validating in joinFromInvite(),
+// without touching the room's encryption key at all.
+let _roomInviteEpoch = 0;
 let _unsubRoom   = null;
 let _roomPushUids = null;
 
@@ -1147,6 +1150,54 @@ function loadRoom()    { return localStorage.getItem(CONFIG.ROOM_KEY); }
 
 const SPLASH_MIN_MS = 800;
 
+// ─── Splash status ───────────────────────────────────────────────────────────
+// Only meaningful on the resumable-session boot path (checkApprovalAndBoot),
+// where the splash can realistically sit on screen for anywhere from under a
+// second to several seconds depending on the network — long enough that a
+// static tagline starts reading as "is this stuck?" The fresh-visit path
+// (straight to join-screen) never calls this; its splash is just the fixed
+// SPLASH_MIN_MS branding pause below, and there's nothing real to report yet.
+//
+// _setSplashStatus no-ops once the splash is no longer the active screen
+// (showScreen() has already swapped to app/waiting/join-screen) — that's what
+// makes it safe to call from a slow-step timer that may fire after boot has
+// already finished one way or another, and it's also why no caller needs to
+// carefully clear every pending timer on every one of checkApprovalAndBoot's
+// many return paths: a stale timer firing after the fact simply does nothing.
+function _setSplashStatus(text) {
+  const el = $('splash');
+  if (!el || !el.classList.contains('active')) return;
+  const sub = el.querySelector('.splash-sub');
+  if (sub) sub.textContent = text;
+}
+let _splashSlowTimer = null, _splashStallTimer = null;
+// Called right before a boot step starts. `fast` replaces the splash line
+// immediately; if the step hasn't resolved by `afterMs`, `slow` replaces it
+// again — so a genuinely fast resume (the common case, now that room lookup
+// no longer waits on auth — see db-manager.js's getDb()) never shows the
+// "slow" wording at all, and a real stall never just sits there looking
+// frozen, it says what it's still waiting on.
+//
+// Separately, a single long-running stall timer (NOT reset on every step —
+// deliberately the opposite of the fast/slow pair above) covers the case
+// none of the per-step wording helps with: something genuinely hung with no
+// error and no rejection, so checkApprovalAndBoot() never reaches another
+// _splashStep call to push the message along. After MIUT_STALL_MS with the
+// splash still up, a manual retry button appears — never leaving the splash
+// as a dead end with no way out besides force-closing the tab.
+const MIUT_STALL_MS = 12000;
+function _splashStep(fast, slow, afterMs = 3500) {
+  clearTimeout(_splashSlowTimer);
+  _setSplashStatus(fast);
+  _splashSlowTimer = setTimeout(() => _setSplashStatus(slow), afterMs);
+  if (!_splashStallTimer) {
+    _splashStallTimer = setTimeout(() => {
+      const el = $('splash'); const btn = $('splash-retry-btn');
+      if (el?.classList.contains('active') && btn) btn.style.display = '';
+    }, MIUT_STALL_MS);
+  }
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   _wireAllHandlers();
   _wireEntropyListeners();
@@ -1651,6 +1702,7 @@ async function handleCreate() {
     await _createBatch.commit();
     window.confirmRoomCreated?.(code, _dbName);
     _roomEpoch = 0;
+    _roomInviteEpoch = 0;
     if (_selectedTtlSec > 0) _roomTtlMs = _selectedTtlSec * 1000;
     state.me = await buildMe(resolveName(), _dbName); state.roomCode = code;
     saveSession(); saveRoom(code);
@@ -1741,6 +1793,7 @@ async function handleEnter() {
     const _expired = await _checkRoomExpiry(code, db, roomSnap);
     if (_expired) { _ping('join_failed', 1, { why: 'expired' }); setLoading(btn, false); return; }
     _roomEpoch = roomSnap.data()?.epoch || 0;
+    _roomInviteEpoch = roomSnap.data()?.inviteEpoch || 0;
     _roomSalt  = roomSnap.data()?.salt  || null;
     _roomTtlMs = Number(roomSnap.data()?.msgTtlMs) > 0 ? Number(roomSnap.data().msgTtlMs) : 0;
       _membersCanManage = roomSnap.data()?.membersCanManage === true;
@@ -1919,6 +1972,7 @@ function bootApp() {
 
 async function checkApprovalAndBoot(_retryCount) {
   _retryCount = _retryCount || 0;
+  if (!_retryCount) _splashStep('Finding your room…', 'Still finding your room — this is taking longer than usual…');
   try {
     // (same room code → same hash → same db index) but db may be stale.
     db = await getDb(state.roomCode);
@@ -1931,6 +1985,7 @@ async function checkApprovalAndBoot(_retryCount) {
     // state. getUID() blocks until auth for this specific shard is ready.
     const _dbName = window.getCurrentDbName?.(state.roomCode) || 'miut-db0';
     _log('log', `[MIUT checkApprovalAndBoot] room=${state.roomCode} attempt=${_retryCount + 1} resolved shard=${_dbName} (saved session uid=${state.me.id})`);
+    _splashStep('Securing your session…', 'Still securing your session…');
     const _resumeUid = await getUID(_dbName);
     if (_resumeUid !== state.me.id) {
       // This is the single most likely cause of "signed in but still
@@ -1950,6 +2005,7 @@ async function checkApprovalAndBoot(_retryCount) {
       return;
     }
 
+    _splashStep('Connecting…', 'Still connecting — please hang on…');
     const _wasLegacy = window.__miutIsLegacyRoom?.(state.roomCode) === true;
     let _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
     const roomSnap = await db.collection('rooms').doc(state.roomCode).get();
@@ -1961,6 +2017,7 @@ async function checkApprovalAndBoot(_retryCount) {
       // Same rule as a manual join: an expired room is deleted, not revived.
       if (await _checkRoomExpiry(state.roomCode, db, roomSnap)) return;
       _roomEpoch = roomSnap.data()?.epoch || 0;
+      _roomInviteEpoch = roomSnap.data()?.inviteEpoch || 0;
       _roomSalt  = roomSnap.data()?.salt  || null;
       _roomTtlMs = Number(roomSnap.data()?.msgTtlMs) > 0 ? Number(roomSnap.data().msgTtlMs) : 0;
       _membersCanManage = roomSnap.data()?.membersCanManage === true;
@@ -2007,6 +2064,7 @@ async function checkApprovalAndBoot(_retryCount) {
       await db.collection('rooms').doc(state.roomCode)
         .collection('members').doc(state.me.id)
         .update({ online: true }).catch(() => {});
+      clearTimeout(_splashSlowTimer); clearTimeout(_splashStallTimer); _splashStallTimer = null;
       bootApp();
     } else if (data.declined) {
       localStorage.removeItem(CONFIG.SESSION_KEY);
@@ -2141,6 +2199,7 @@ async function declineUser(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ online: false, declined: true });
+    _logModeration('declined', uid, name);
     toast(`${name} was declined`, '', 'err');
   } catch(e) { errToast('Couldn\u2019t decline that request', e); }
 }
@@ -2172,6 +2231,7 @@ async function promoteToAdmin(uid, name) {
       .collection('members').doc(uid)
       .update({ role: 'admin' });
     await sendSys(`${name} was promoted to admin`);
+    _logModeration('promoted', uid, name);
     toast(`${name} is now Admin`, '', 'star');
   } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
 }
@@ -2198,6 +2258,7 @@ async function demoteMember(uid, name) {
       .collection('members').doc(uid)
       .update({ role: 'member' });
     await sendSys(`${name} was demoted to member`);
+    _logModeration('demoted', uid, name);
     toast(`${name} is now a member`, '', 'ok');
   } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
 }
@@ -2235,6 +2296,7 @@ async function blockMember(uid, name) {
     // reliably fire for every departure path. Blocking is a deliberate
     // security action; it shouldn't be left to chance.
     await _autoRotateEpoch('member blocked');
+    _logModeration('blocked', uid, name);
     toast(`${name} blocked`, 'They can no longer rejoin this room.', 'trash');
   } catch (e) { errToast('Couldn\u2019t block that member', e); }
 }
@@ -2413,6 +2475,15 @@ function startRoomListener() {
       if (newEpoch > _roomEpoch) {
         _roomEpoch = newEpoch;
         toast('Encryption key rotated', `Epoch ${newEpoch} — new messages use a fresh key`, 'key');
+      }
+      // Invite-link epoch — versions the invite tag, not the encryption key
+      // (see rotateInviteLink()). Keep this live so a freshly generated
+      // share link always reflects the room's current epoch, and drop any
+      // cached tag from before the change (it would now be wrong).
+      const newInviteEpoch = d.inviteEpoch || 0;
+      if (newInviteEpoch !== _roomInviteEpoch) {
+        _roomInviteEpoch = newInviteEpoch;
+        _inviteTagCache.clear();
       }
       // Message TTL — 0 = off, otherwise milliseconds
       const newTtl = (d.msgTtlMs || 0);
@@ -2634,6 +2705,48 @@ function _runBackground(fn) {
   return setTimeout(fn, 0);
 }
 
+// ─── Expiry "dust" dissolve ────────────────────────────────────────────────
+// Replaces the old plain opacity/scale shrink with a brief scatter of small
+// fading particles drifting off the bubble — a deliberate "this chose to
+// disappear" moment instead of looking like the message just glitched out,
+// which fits the app's whole "digital ghosts" framing. Pure CSS transforms/
+// opacity, no canvas and no per-frame JS, so it stays cheap even if several
+// messages expire in the same 5s sweep tick. The particles live in their own
+// `position:fixed` host appended to <body> — not inside the message wrapper
+// — so they can keep drifting for their own ~1s after the wrapper itself has
+// already faded out and been removed (see _runExpirySweep's expired branch,
+// which runs this then shrinks/removes the real element on its own, faster
+// timeline) without that removal having to wait for the dust to finish.
+function _dustDissolve(w) {
+  try {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    const rect = (w.querySelector('.msg-bubble') || w).getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return; // nothing worth animating off-screen
+    const host = document.createElement('div');
+    host.className = 'msg-dust-host';
+    host.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;pointer-events:none;z-index:9999;`;
+    // Density scales with bubble size (a one-line text bubble gets fewer
+    // specks than a full-width image), clamped so a huge image doesn't spawn
+    // an absurd number of nodes.
+    const n = Math.min(26, Math.max(10, Math.round((rect.width * rect.height) / 900)));
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < n; i++) {
+      const p = document.createElement('span');
+      p.className = 'msg-dust-particle';
+      const x = Math.random() * rect.width, y = Math.random() * rect.height;
+      const dx = Math.round((Math.random() - 0.5) * 70);           // sideways drift
+      const dy = Math.round(18 + Math.random() * 54);              // settles downward, like ash
+      const dur = Math.round(500 + Math.random() * 380), delay = Math.round(Math.random() * 160);
+      const size = (2 + Math.random() * 3).toFixed(1);
+      p.style.cssText = `left:${x}px;top:${y}px;width:${size}px;height:${size}px;--dx:${dx}px;--dy:${dy}px;animation-duration:${dur}ms;animation-delay:${delay}ms;`;
+      frag.appendChild(p);
+    }
+    host.appendChild(frag);
+    document.body.appendChild(host);
+    setTimeout(() => host.remove(), 1100);
+  } catch {} // purely cosmetic — never let a rendering hiccup block the real expiry/delete
+}
+
 function _runExpirySweep() {
   if (!_roomTtlMs || !state.roomCode) return;
   const now = Date.now();
@@ -2648,12 +2761,12 @@ function _runExpirySweep() {
     const timeLeft = _roomTtlMs - (now - ts);
 
     if (timeLeft <= 0) {
-      // ── Expired: fade out, then delete from Firestore + the IDB cache ───
+      // ── Expired: dust-dissolve, then delete from Firestore + the IDB cache ─
       w.dataset.expired = '1';
-      w.style.transition = 'opacity .4s, transform .4s';
+      if (visible) _dustDissolve(w);
+      w.style.transition = 'opacity .32s ease-out';
       w.style.opacity    = '0';
-      w.style.transform  = 'scale(.92)';
-      setTimeout(() => w.remove(), 420);
+      setTimeout(() => w.remove(), 340);
       const docId = w.dataset.docId || '';
       // A chunked file's bubble only knows chunk 0's docId, but every chunk
       // shares the groupId and must go together (handled in _purgeExpiredDoc).
@@ -2894,6 +3007,27 @@ async function rotateKey() {
     toast('Key rotated', `Epoch ${newEpoch} now active`, 'key');
   } catch(e) { errToast('Couldn\u2019t rotate the key', e); }
 }
+// Invalidates every invite link generated so far for this room (see
+// _inviteTagOf/joinFromInvite) without touching the encryption key or
+// kicking anyone already in. Same permission tier as rotateKey() \u2014
+// _canManage() (admin, or a manager when membersCanManage is on) \u2014 and the
+// same Firestore-rules field allowlist (see isRoomManager's hasOnly()).
+async function rotateInviteLink() {
+  if (!_canManage() || !state.roomCode) return;
+  const ok = await showConfirm(
+    'Reset Invite Link?',
+    'Anyone still holding an old invite link for this room will no longer be able to use it to join \u2014 they\u2019ll need a fresh one. People already in the room are not affected.',
+    'RESET'
+  );
+  if (!ok) return;
+  const newInviteEpoch = _roomInviteEpoch + 1;
+  try {
+    await db.collection('rooms').doc(state.roomCode).update({ inviteEpoch: newInviteEpoch });
+    _roomInviteEpoch = newInviteEpoch;
+    _inviteTagCache.clear();
+    toast('Invite link reset', 'Old invite links for this room no longer work', 'link');
+  } catch(e) { errToast('Couldn\u2019t reset the invite link', e); }
+}
 async function loadCachedMessages() {
   const code = state.roomCode;
   _historyOldestDoc  = null;
@@ -3073,154 +3207,108 @@ function _updateLoadEarlierBtn() {
   btn.textContent = '↑ Load earlier messages';
 }
 
-/* PRESENCE-BEGIN */
 // A member's raw `online` flag can get stuck `true` after a real tab/browser
-// close: beforeunload's write is a plain async Firestore call with no delivery
-// guarantee on page teardown. Presence is therefore a claim that needs a recent
-// heartbeat (`lastSeen`) to back it up, and every surface that shows or counts
-// who is online goes through the helpers in this block.
-function _hbMillis(v) {
-  if (!v) return 0;
-  if (typeof v.toMillis === 'function') return v.toMillis();
-  return typeof v === 'number' ? v : 0;
-}
-
-function _isLiveMember(m, uid, myId, now) {
-  if (!m || m.online !== true) return false;
-  if (uid === myId) return true;
-  return _hbMillis(m.lastSeen) > now - CONFIG.PRESENCE_STALE_MS;
-}
-
-function _liveDocs(snap, myId, now) {
-  return snap.docs.filter(d => _isLiveMember(d.data(), d.id, myId, now));
-}
-
-function _liveSnap(snap, live) {
-  return {
-    docs: live,
-    size: live.length,
-    empty: live.length === 0,
-    metadata: snap.metadata,
-    forEach: fn => live.forEach(fn),
-    docChanges: () => snap.docChanges(),
-  };
-}
-/* PRESENCE-END */
-
+// close — beforeunload's write is a plain async Firestore call with no
+// delivery guarantee on page teardown, so it very often never lands. Every
+// UI surface that shows presence must treat `online` as a claim that needs
+// corroborating with a recent heartbeat (`lastSeen`), not as ground truth on
+// its own — otherwise a member who closed their browser can show "online"
+// indefinitely to everyone else in the room.
 function _isTrulyOnline(uid, m) {
-  return _isLiveMember(m, uid, state.me?.id, Date.now());
-}
-
-async function _liveOthersCount(code, myId) {
-  try {
-    const snap = await Promise.race([
-      db.collection('rooms').doc(code).collection('members').where('online', '==', true).get(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('presence read timeout')), 2500)),
-    ]);
-    return _liveDocs(snap, myId, Date.now()).filter(d => d.id !== myId).length;
-  } catch {
-    return null;
-  }
-}
-
-function _stopPresenceTimer() {
-  if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
-}
-
-function _startPresenceTimer(code) {
-  _stopPresenceTimer();
-  _presenceTimer = setInterval(() => {
-    if (document.hidden || state.roomCode !== code || !_rawMembersSnap) return;
-    _applyPresence(code, _rawMembersSnap, true).catch(() => {});
-  }, PRESENCE_REFRESH_MS);
-}
-
-async function _applyPresence(code, snap, fromTimer) {
-  if (state.roomCode !== code) return;
-  _rawMembersSnap = snap;
-  const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
-  const _realOnlineCount = _liveNow.length;
-  const liveSnap = _liveSnap(snap, _liveNow);
-  const changed = _onlineCount !== _realOnlineCount;
-  _onlineCount = _realOnlineCount;
-
-  if (!fromTimer) {
-    if (_canManage()) {
-      snap.docChanges().forEach(ch => {
-        if (ch.type === 'added') {
-          const d = ch.doc.data();
-          if (!d.approved && ch.doc.id !== state.me?.id) {
-            playSound('receive');
-            toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
-          }
-        }
-      });
-    }
-
-    snap.docChanges().forEach(ch => {
-      if (ch.type !== 'removed') return;
-      const d = ch.doc.data();
-      _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
-        approved: d.approved, isMine: ch.doc.id === state.me?.id,
-        _presenceSettled, _isAdmin, blocked: d.blocked,
-      });
-      if (!_presenceSettled) {
-        _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing)');
-      } else if (!_isAdmin) {
-        _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
-      } else if (ch.doc.id === state.me?.id) {
-        _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
-      } else if (!d.approved) {
-        _log('debug', '[MIUT epoch] skip rotate: departing member was not approved');
-      } else {
-        _log('debug', '[MIUT epoch] rotating now, all conditions met');
-        _autoRotateEpoch('member left').catch(() => {});
-      }
-    });
-  } else if (!changed) {
-    return;
-  }
-
-  updateOnlineUI();
-  _lastMembersSnap = liveSnap;
-  renderMembers(liveSnap);
-
-  if (fromTimer) return;
-
-  // Wipe empty room when last member leaves.
-  // _presenceSettled guards against the very first snapshot firing before the
-  // current user's online:true has propagated: without it, session restore sees
-  // count=0 and wipes a perfectly healthy room. Only members with a fresh
-  // heartbeat count, so a stuck online flag never keeps a dead room alive.
-  if (_presenceSettled && _realOnlineCount === 0 && state.me) {
-    await _handleRoomBecameEmpty(code);
-  } else if (_realOnlineCount > 0 && _roomWasEmpty) {
-    // Someone (re)joined before the empty-room countdown fired: rescue the room
-    // by clearing the pending schedule, otherwise it could be deleted out from
-    // under whoever just came back. Explicit null rather than FieldValue.delete()
-    // keeps the field present for schema consistency; Firestore's `<=` range
-    // queries (like the cleanup cron's) never match null.
-    _roomWasEmpty = false;
-    db.collection('rooms').doc(code).update({
-      emptyAt: null,
-      autoDeleteAt: null,
-    }).catch(() => {});
-  }
-  _presenceSettled = true;
+  if (!m || m.online !== true) return false;
+  if (uid === state.me?.id) return true; // our own tab always knows its real state
+  const hb = m.lastSeen?.toMillis ? m.lastSeen.toMillis() : (m.lastSeen || 0);
+  return hb > Date.now() - CONFIG.PRESENCE_STALE_MS;
 }
 
 function startPresenceListener() {
   const code = state.roomCode;
-  // Matches the equivalent teardown in stopListeners: a stale unsubscribe can
-  // throw after a connection drop invalidates it, and without this try/catch
-  // that throw aborted startPresenceListener() before the new listener was
-  // attached, leaving presence silently dead for the rest of the session.
+  // Matches the equivalent teardown at line ~3280 (stopChatListeners): a
+  // stale unsubscribe can throw after a connection drop invalidates it, and
+  // without this try/catch that throw aborted startPresenceListener() before
+  // the new listener was ever attached — leaving presence silently dead for
+  // the rest of that session (an undercount, not a double-listen risk).
   if (_unsubMembers) { try { _unsubMembers(); } catch {} }
 
   _unsubMembers = db.collection('rooms').doc(code)
     .collection('members').where('online', '==', true)
-    .onSnapshot(snap => _applyPresence(code, snap, false), _healListener('presence', () => startPresenceListener(), { quiet: true }));
-  _startPresenceTimer(code);
+    .onSnapshot(async snap => {
+      _onlineCount = snap.size;
+
+      // Notify admin of new pending users
+      if (_canManage()) {
+        snap.docChanges().forEach(ch => {
+          if (ch.type === 'added') {
+            const d = ch.doc.data();
+            if (!d.approved && ch.doc.id !== state.me?.id) {
+              playSound('receive');
+              toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
+            }
+          }
+        });
+      }
+
+      // Auto-rotate key when an approved member goes offline (forward secrecy).
+      // Deliberately NOT nested inside the `if (_isAdmin)` block above — that
+      // outer gate meant that when _isAdmin was false for any reason, this
+      // whole check (and its diagnostics) never even ran, making a real
+      // failure here indistinguishable from "admin status wasn't detected
+      // yet." Instrumented with console.debug at every branch — if this
+      // stops firing again, check devtools console for exactly which
+      // condition failed rather than guessing blind.
+      snap.docChanges().forEach(ch => {
+        if (ch.type !== 'removed') return;
+        const d = ch.doc.data();
+        _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
+          approved: d.approved, isMine: ch.doc.id === state.me?.id,
+          _presenceSettled, _isAdmin, blocked: d.blocked,
+        });
+        if (!_presenceSettled) {
+          _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing — see startPresenceListener)');
+        } else if (!_isAdmin) {
+          _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
+        } else if (ch.doc.id === state.me?.id) {
+          _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
+        } else if (!d.approved) {
+          _log('debug', '[MIUT epoch] skip rotate: departing member was not approved (or was just blocked, which force-rotates separately)');
+        } else {
+          _log('debug', '[MIUT epoch] rotating now — all conditions met');
+          _autoRotateEpoch('member left').catch(() => {});
+        }
+      });
+
+      updateOnlineUI();   // updateOnlineUI also called inside renderMembers with correct approved count
+      _lastMembersSnap = snap;
+      renderMembers(snap);
+
+      // Wipe empty room when last member leaves.
+      // _presenceSettled guards against the very first snapshot firing before
+      // the current user's online:true has propagated — without it, session
+      // restore sees count=0 and wipes a perfectly healthy room.
+      // Only wipe if NO approved members exist at all (not just online ones)
+      // so offline-but-approved members don't lose their room.
+      // Count truly-online members: online:true AND heartbeat not stale
+      let _realOnlineCount = 0;
+      snap.docs.forEach(d => { if (_isTrulyOnline(d.id, d.data())) _realOnlineCount++; });
+
+      if (_presenceSettled && _realOnlineCount === 0 && state.me) {
+        await _handleRoomBecameEmpty(code);
+      } else if (_realOnlineCount > 0 && _roomWasEmpty) {
+        // Someone (re)joined before the empty-room countdown fired — rescue
+        // the room by clearing the pending schedule, otherwise it could get
+        // deleted out from under whoever just came back.
+        _roomWasEmpty = false;
+        // Explicit null rather than FieldValue.delete() — keeps the field
+        // present for schema consistency across rooms. Firestore's `<=`
+        // range queries (like the cleanup cron's) never match null, so
+        // this is exactly as safe as deleting the field outright.
+        db.collection('rooms').doc(code).update({
+          emptyAt: null,
+          autoDeleteAt: null,
+        }).catch(() => {});
+      }
+      _presenceSettled = true;
+    }, _healListener('presence', () => startPresenceListener(), { quiet: true }));
 }
 
 /**
@@ -3494,8 +3582,6 @@ function stopListeners() {
   stopChatListeners();
   if (_unsubMembers) { try { _unsubMembers(); } catch {} _unsubMembers = null; }
   if (_unsubRoom)    { try { _unsubRoom();    } catch {} _unsubRoom    = null; }
-  _stopPresenceTimer();
-  _rawMembersSnap = null;
 }
 
 function showTypingUI(typers) {
@@ -4116,6 +4202,54 @@ async function _showMsgInfo(docId) {
   overlay.style.display = 'flex';
 }
 
+// ─── Audit log viewer ─────────────────────────────────────────────────────────
+// Renders the durable moderation record written by _logModeration(). A plain
+// one-time fetch (not a live listener) — this is a "check when I want to look"
+// view, not something that needs to update while open.
+function closeAuditLog() {
+  const overlay = $('audit-log-modal');
+  if (overlay) overlay.style.display = 'none';
+}
+
+const _AUDIT_ACTION_TEXT = {
+  blocked:     name => `blocked ${name}`,
+  declined:    name => `declined ${name}'s join request`,
+  promoted:    name => `promoted ${name} to admin`,
+  demoted:     name => `demoted ${name} to member`,
+  msg_deleted: ()   => `deleted a member's message`,
+};
+
+async function openAuditLog() {
+  const overlay = $('audit-log-modal');
+  if (!overlay || !state.roomCode || !db || !_canManage()) return;
+  overlay.style.display = 'flex';
+  const rowsEl  = $('audit-log-rows');
+  const emptyEl = $('audit-log-empty');
+  rowsEl.innerHTML = '';
+  emptyEl.style.display = 'none';
+  let snap;
+  try {
+    snap = await db.collection('rooms').doc(state.roomCode).collection('auditLog')
+      .orderBy('createdAt', 'desc').limit(100).get();
+  } catch (e) {
+    toast('Audit log', "Couldn't load the log. Please try again.", 'err');
+    return;
+  }
+  if (snap.empty) { emptyEl.style.display = ''; return; }
+  rowsEl.innerHTML = snap.docs.map(d => {
+    const e = d.data();
+    const describe = _AUDIT_ACTION_TEXT[e.action] || (() => e.action || 'unknown action');
+    const text = describe(esc(e.targetName || 'a member'));
+    const when = _createdMs(e) ? new Date(_createdMs(e)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const actor = esc(e.actorName || 'Someone');
+    return `<div class="mi-reader">
+      <span class="mi-reader-avatar" style="background:${avatarColor(e.actorName || '?')}">${esc(initials(e.actorName || '?'))}</span>
+      <span class="mi-reader-name"><strong>${actor}</strong> ${text}</span>
+      <span class="mi-reader-time">${esc(when)}</span>
+    </div>`;
+  }).join('');
+}
+
 async function _deleteSelected(forEveryone) {
   if (!_selectedIds.size) return;
   const ids = [..._selectedIds];
@@ -4125,9 +4259,14 @@ async function _deleteSelected(forEveryone) {
     const w = document.querySelector(`.msg-wrapper[data-doc-id="${CSS.escape(id)}"]`);
     // Admins can delete-for-everyone on any message, not just their own —
     // matches the "Everyone" button's own visibility rule in _updateSelectBar.
-    if (forEveryone && (_isAdmin || w?.classList.contains('sent'))) {
+    const isOwnMsg = w?.classList.contains('sent');
+    if (forEveryone && (_isAdmin || isOwnMsg)) {
       _softDeleteLocal(w);     // instant
       _softDeleteRemote(id);   // background
+      // Only log when this is actually moderation — an admin hiding someone
+      // ELSE's message. Deleting your own message (own or admin) is routine
+      // cleanup, not an action anyone needs accountability for.
+      if (_isAdmin && !isOwnMsg) _logModeration('msg_deleted', id, null);
       deleted++;
     } else if (!forEveryone) {
       w?.remove(); // "delete for me" — local-only, doesn't touch Firestore
@@ -4195,6 +4334,7 @@ async function wipeRoom(code, fsInstance) {
     await batchDelete('messages');
     await batchDelete('typing');
     await batchDelete('members');
+    await batchDelete('auditLog');
     // Firestore rules now require isRoomAdmin() for room doc deletion.
     await fs.collection('rooms').doc(code).delete();
     window.markRoomExpired?.(code);
@@ -4557,6 +4697,30 @@ async function sendSys(text, roomCodeOverride, meOverride) {
     createdAt: ts_now(),
     ts:        _sts,
   }).catch(() => {});
+}
+
+// ─── Moderation audit log ────────────────────────────────────────────────────
+// Durable, admin/manager-visible record of moderation actions — distinct
+// from the ephemeral sendSys() chat notice some of these also post (which is
+// broadcast to everyone, has no fixed action/actor/target shape, and is
+// subject to the room's normal message TTL/cleanup like any other message).
+// firestore.rules forbids update/delete entirely on this subcollection, so
+// once written an entry can't be edited or hidden later — including by the
+// admin who performed the action. Best-effort: a failed write never blocks
+// the moderation action itself, since this is a record of what happened,
+// not a gate on whether it's allowed to happen.
+async function _logModeration(action, targetUid, targetName) {
+  if (!state.roomCode || !state.me?.id) return;
+  try {
+    await db.collection('rooms').doc(state.roomCode).collection('auditLog').add({
+      action,                              // 'blocked' | 'declined' | 'promoted' | 'demoted' | 'msg_deleted'
+      actorUid:   state.me.id,
+      actorName:  state.me.name || '',
+      targetUid:  targetUid  || null,       // a message id for 'msg_deleted', a member uid otherwise
+      targetName: targetName || null,
+      createdAt:  ts_now(),
+    });
+  } catch { /* best-effort — never block the moderation action itself */ }
 }
 
 // ─── Read receipts ────────────────────────────────────────────────────────────
@@ -4935,7 +5099,7 @@ export async function renderMsg(data, docId, insertBeforeEl) {
 
   if (data.type === 'text') {
     bubble = renderTextContent(plainText) + (data.edited ? '<span class="msg-edited"> ✎</span>' : '');
-  } else if (data.type === 'image' || data.type === 'video' || data.type === 'file') {
+  } else if (data.type === 'image' || data.type === 'video' || data.type === 'file' || data.type === 'voice' || data.type === 'sketch') {
     if (data.encData) {
       const uid = 'med_' + (data.ts||Date.now()) + '_' + Math.random().toString(36).slice(2,5);
       bubble = buildMediaPlaceholder(uid, data);
@@ -4944,6 +5108,11 @@ export async function renderMsg(data, docId, insertBeforeEl) {
     } else {
       bubble = `<div class="msg-media-err">Media unavailable</div>`;
     }
+  } else if (data.type === 'poll') {
+    try {
+      const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
+      bubble = _renderPollBody(docId, parsed.q, parsed.o, data.votes);
+    } catch { bubble = `<div class="msg-media-err">Poll unavailable</div>`; }
   }
 
   const senderLine = !isMine
@@ -5054,6 +5223,15 @@ export async function renderMsg(data, docId, insertBeforeEl) {
   // Swipe-left-to-reply gesture on the bubble
   addSwipeReply(wrap, data, plainText);
 
+  if (data.type === 'poll') {
+    wrap.querySelectorAll('.msg-poll-opt').forEach(optEl => {
+      optEl.addEventListener('click', () => {
+        const current = data.votes?.[state.me?.id];
+        votePoll(docId, Number(optEl.dataset.opt), current);
+      });
+    });
+  }
+
   _placeMsg(area, wrap, data, insertBeforeEl);
   if (data.sig && data.type === 'text') {
     // D3: verify signature after DOM paint (async, non-blocking)
@@ -5103,7 +5281,7 @@ const _lazyIO = typeof IntersectionObserver !== 'undefined'
         const data = uid && _lazyDataMap.get(uid);
         if (data) {
           _lazyDataMap.delete(uid);
-          _loadFileTransfer().then(ft => ft.decryptAndShow(data.encData, data.mime, data.type, data.fileName, uid)).catch(() => {});
+          _loadFileTransfer().then(ft => ft.decryptAndShow(data.encData, data.mime, data.type, data.fileName, uid, { durationSec: data.durationSec })).catch(() => {});
         }
       });
     }, { rootMargin: '400px' })  // pre-load 400px ahead
@@ -5112,7 +5290,7 @@ const _lazyIO = typeof IntersectionObserver !== 'undefined'
 function _lazyDecrypt(uid, data) {
   const _do = () => {
     _log('debug', '[MIUT media] decrypting now (poll gave up or no IntersectionObserver):', uid, { type: data.type, hasEncData: !!data.encData });
-    _loadFileTransfer().then(ft => ft.decryptAndShow(data.encData, data.mime || 'application/octet-stream', data.type, data.fileName, uid)).catch(() => {});
+    _loadFileTransfer().then(ft => ft.decryptAndShow(data.encData, data.mime || 'application/octet-stream', data.type, data.fileName, uid, { durationSec: data.durationSec })).catch(() => {});
   };
   if (!data.encData) {
     _log('warn', '[MIUT media] _lazyDecrypt called with no encData at all — this message will show "Media unavailable":', uid, data);
@@ -5120,10 +5298,11 @@ function _lazyDecrypt(uid, data) {
   if (!_lazyIO) { setTimeout(_do, 60); return; }
   // Store in Map (NOT dataset) to avoid attribute size limits on large base64
   _lazyDataMap.set(uid, {
-    encData:  data.encData || '',
-    mime:     data.mime    || 'application/octet-stream',
-    type:     data.type    || 'file',
-    fileName: data.fileName || '',
+    encData:     data.encData || '',
+    mime:        data.mime    || 'application/octet-stream',
+    type:        data.type    || 'file',
+    fileName:    data.fileName || '',
+    durationSec: data.durationSec, // voice notes only — see decryptAndShow's 'voice' branch
   });
   // Poll until placeholder DOM element exists, then observe
   let tries = 0;
@@ -5337,6 +5516,10 @@ async function confirmDeleteMsg(docId, wrapEl) {
   if (!ok) return;
   _softDeleteLocal(wrapEl);     // instant — no network wait
   _softDeleteRemote(docId);     // background
+  // Same moderation-vs-routine-cleanup distinction as the bulk-select path
+  // in _deleteSelected() — only log when an admin is hiding someone ELSE's
+  // message, not when deleting their own.
+  if (_isAdmin && !wrapEl?.classList.contains('sent')) _logModeration('msg_deleted', docId, null);
   _renderedIds.delete(docId);
 }
 
@@ -5360,6 +5543,22 @@ async function patchMsg(id, data) {
     const bubble = wrapEl.querySelector('.msg-bubble');
     if (bubble) bubble.innerHTML = renderTextContent((await _screenIncomingText(await dec(data.enc, state.roomCode, data.senderId), id, data.senderId)).text) + '<span class="msg-edited"> ✎</span>';
     if (data.sig) requestAnimationFrame(() => verifyAndBadge(data, id));
+  }
+  // Someone (possibly us, from another tab) voted — re-render the tally in
+  // place. Re-decrypting the question/options on every vote is wasteful but
+  // simple and still cheap (same symmetric key, no network call); polls
+  // don't get enough traffic for this to matter.
+  if (data.type === 'poll') {
+    const bubble = wrapEl.querySelector('.msg-bubble');
+    if (bubble) {
+      try {
+        const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
+        bubble.innerHTML = _renderPollBody(id, parsed.q, parsed.o, data.votes);
+        bubble.querySelectorAll('.msg-poll-opt').forEach(optEl => {
+          optEl.addEventListener('click', () => votePoll(id, Number(optEl.dataset.opt), data.votes?.[state.me?.id]));
+        });
+      } catch {}
+    }
   }
 }
 /**
@@ -6170,15 +6369,28 @@ function copyRoomCode() {
 /* INVITE-TAG-BEGIN */
 const _inviteTagCache = new Map();
 
-function _inviteTagOf(code) {
-  const key = String(code);
+// `epoch` defaults to the currently-joined room's live invite epoch
+// (_roomInviteEpoch) so every existing call site that doesn't care about
+// epochs keeps working unchanged. joinFromInvite() passes the TARGET room's
+// epoch explicitly, since at that point the user hasn't joined it yet and
+// _roomInviteEpoch would still reflect whatever room (if any) they were
+// previously in. Folding the epoch into the PBKDF2 salt means rotating it
+// (rotateInviteLink()) changes every tag this produces for that room, which
+// is the entire revocation mechanism — no separate "revoked" list needed.
+//
+// Caches the in-flight PROMISE, not just the resolved tag — two concurrent
+// callers for the same (code, epoch) (e.g. startChatListeners' prewarm
+// racing a share-button tap) share one PBKDF2 computation (200,000
+// iterations isn't free) instead of each running it separately.
+function _inviteTagOf(code, epoch = _roomInviteEpoch) {
+  const key = `${code}|${epoch}`;
   let pending = _inviteTagCache.get(key);
   if (!pending) {
     pending = (async () => {
       const enc = new TextEncoder();
-      const material = await crypto.subtle.importKey('raw', enc.encode(key), 'PBKDF2', false, ['deriveBits']);
+      const material = await crypto.subtle.importKey('raw', enc.encode(String(code)), 'PBKDF2', false, ['deriveBits']);
       const bits = await crypto.subtle.deriveBits(
-        { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('miut-invite-tag-v1'), iterations: 200000 },
+        { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`miut-invite-tag-v1:${epoch}`), iterations: 200000 },
         material, 48
       );
       let bin = '';
@@ -6193,6 +6405,11 @@ function _inviteTagOf(code) {
 /* INVITE-TAG-END */
 
 let _inviteTag = '';
+// True for a tag parsed from a current-format "#j=" link (joinFromInvite()
+// enforces the epoch-aware match). False for a legacy ("#r="/"?r=") link,
+// which predates inviteEpoch entirely and never carried a real tag to
+// begin with — see _detectInviteParam()/_scrubLegacyInvite().
+let _inviteTagStrict = false;
 
 async function shareRoomLink() {
   if (!state.roomCode) return;
@@ -6262,9 +6479,10 @@ async function _scrubLegacyInvite(code) {
 function _detectInviteParam() {
   try {
     const hm = /^#j=([A-Za-z0-9_-]{8})$/.exec(window.location.hash || '');
-    if (hm) { _inviteTag = hm[1]; return hm[1]; }
+    if (hm) { _inviteTag = hm[1]; _inviteTagStrict = true; return hm[1]; }
     const legacy = _legacyInviteCode();
     if (!legacy) return null;
+    _inviteTagStrict = false; // legacy links predate inviteEpoch — never enforced
     _scrubLegacyInvite(legacy);
     return 'legacy';
   } catch { return null; }
@@ -6292,7 +6510,16 @@ function _markInviteCodePasted() { _invPfPasted = true; }
 function checkInviteCode(el) {
   clearTimeout(_invPfT); window.cancelPrefetch?.();
   const wasPaste = _invPfPasted; _invPfPasted = false;
-  { const v = el.value; _invPfT = setTimeout(() => window.prefetchRoom?.(v), wasPaste ? 0 : 450); }
+  // Once the code already looks complete (same test the Join button uses to
+  // enable itself), a further pause means "about to tap Join", not "still
+  // typing" — shrink the wait so prefetch isn't racing the tap. Below that
+  // length almost nothing passes this check, so it doesn't add extra
+  // registry lookups on ordinary mid-typing pauses — see the matching
+  // comment on input-room-code's own handler.
+  { const v = el.value; const trimmed = v.trim();
+    const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 6;
+    const delay = wasPaste ? 0 : (looksDone ? 150 : 450);
+    _invPfT = setTimeout(() => window.prefetchRoom?.(v), delay); }
   const btn = $('invite-join-btn');
   const err = $('invite-error'); if (err) err.textContent = '';
   const code = el.value.trim();
@@ -6305,10 +6532,6 @@ async function joinFromInvite() {
   const err  = $('invite-error');
   if (!validateRoomCode(code)) {
     if (err) err.textContent = 'Room code contains invalid characters.';
-    return;
-  }
-  if (_inviteTag && (await _inviteTagOf(code)) !== _inviteTag) {
-    if (err) err.textContent = "That code doesn't match this invite link.";
     return;
   }
   if (!(await checkRateLimit('enter'))) return;
@@ -6336,6 +6559,22 @@ async function joinFromInvite() {
       if (btn) { btn.disabled = false; const sp = btn.querySelector('span'); if (sp) sp.textContent = 'Join Room'; }
       return;
     }
+
+    // Moved here from before the shard/snapshot resolution above — this check
+    // now needs the room's CURRENT inviteEpoch from Firestore, since rotating
+    // it (rotateInviteLink()) intentionally changes what tag a given room
+    // code produces, invalidating any link generated before the rotation.
+    // Skipped entirely for legacy-format (#r=/?r=) links — see
+    // _detectInviteParam()/_inviteTagStrict.
+    if (_inviteTag && _inviteTagStrict) {
+      const liveEpoch = roomSnap.data()?.inviteEpoch || 0;
+      if ((await _inviteTagOf(code, liveEpoch)) !== _inviteTag) {
+        if (err) err.textContent = 'This invite link is no longer valid — ask for a fresh one.';
+        if (btn) { btn.disabled = false; const sp = btn.querySelector('span'); if (sp) sp.textContent = 'Join Room'; }
+        return;
+      }
+    }
+
     _saveWrongState({ wrongCount: 0, lockedUntil: 0 });
     if ((roomSnap.data()?.blockedUsers || []).includes(uid)) {
       _ping('join_failed', 1, { why: 'blocked' });
@@ -6344,6 +6583,7 @@ async function joinFromInvite() {
       return;
     }
     _roomEpoch = roomSnap.data()?.epoch || 0;
+    _roomInviteEpoch = roomSnap.data()?.inviteEpoch || 0;
     _roomSalt  = roomSnap.data()?.salt  || null;
     _roomTtlMs = Number(roomSnap.data()?.msgTtlMs) > 0 ? Number(roomSnap.data().msgTtlMs) : 0;
       _membersCanManage = roomSnap.data()?.membersCanManage === true;
@@ -6452,10 +6692,7 @@ async function handleLogout() {
   // Note: this only warns about expiry if leaving would empty the room —
   // if others are still online, the room stays alive regardless of the
   // expiry setting (expiry only counts once everyone has left).
-  const _leavingRoomCode = state.roomCode;
-  const _leavingMe       = state.me;
-  const _othersLive = _leavingRoomCode && _leavingMe ? await _liveOthersCount(_leavingRoomCode, _leavingMe.id) : null;
-  const _leavingEmptiesRoom = _othersLive === null ? _onlineCount <= 1 : _othersLive === 0;
+  const _leavingEmptiesRoom = _onlineCount <= 1;
   let _rejoinNote;
   if (!_leavingEmptiesRoom) {
     _rejoinNote = 'You can rejoin using the room code — others are still in the room, so it stays open.';
@@ -6471,6 +6708,8 @@ async function handleLogout() {
 
   // Snapshot everything the background cleanup below will need — state.*
   // gets cleared in the next few lines so the UI can close instantly.
+  const _leavingRoomCode = state.roomCode;
+  const _leavingMe       = state.me;
   const _wasAdmin        = state.me?.role === 'admin';
 
   clearMyTyping();
@@ -6583,8 +6822,12 @@ function openSettings() {
   }
 
   const rotateRow = $('rotate-key-row');
+  const inviteRotateRow = $('invite-rotate-row');
+  const auditLogRow = $('audit-log-row');
   if (approvalRow) approvalRow.style.display = _canManage() ? 'flex' : 'none';
   if (rotateRow)   rotateRow.style.display   = _canManage() ? 'flex' : 'none';
+  if (inviteRotateRow) inviteRotateRow.style.display = _canManage() ? 'flex' : 'none';
+  if (auditLogRow) auditLogRow.style.display = _canManage() ? 'flex' : 'none';
   const manageRow = $('members-manage-row');
   if (manageRow) {
     manageRow.style.display = _isAdmin ? 'flex' : 'none';
@@ -7113,7 +7356,20 @@ function _wireAllHandlers() {
       clearTimeout(_pfT); window.cancelPrefetch?.();
       const v = e.target.value;
       const wasPaste = _pfPasted; _pfPasted = false;
-      _pfT = setTimeout(() => window.prefetchRoom?.(v), wasPaste ? 0 : 450);
+      // Once the code already looks complete (the same _ROOM_CODE_RE +
+      // length check the Join button itself uses to enable), a further pause
+      // means "I'm done typing, about to tap Join", not "still typing mid-
+      // code" — so shrink the wait from 450ms to 150ms instead of leaving
+      // prefetch to race the tap. Left the full 450ms in place for anything
+      // shorter: codes are 6-64 free-form characters with no fixed length to
+      // detect "done" from, and almost no keystroke passes this check before
+      // the minimum length, so ordinary mid-typing pauses on a not-yet-valid
+      // partial code still get the original, more conservative delay (no
+      // extra load on the registry's request budget for those).
+      const trimmed = v.trim();
+      const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 6;
+      const delay = wasPaste ? 0 : (looksDone ? 150 : 450);
+      _pfT = setTimeout(() => window.prefetchRoom?.(v), delay);
     });
   }
 
@@ -7187,6 +7443,36 @@ function _wireAllHandlers() {
   on('attach-photo',  'click', () => { closeAttachTabs(); $('file-input-photo')?.click(); });
   on('attach-video',  'click', () => { closeAttachTabs(); $('file-input-video')?.click(); });
   on('attach-file',   'click', () => { closeAttachTabs(); $('file-input-file')?.click(); });
+  on('attach-voice',  'click', () => { startVoiceRecording(); });
+  on('attach-sketch', 'click', () => { closeAttachTabs(); openSketchComposer(); });
+  on('attach-poll',   'click', () => { closeAttachTabs(); openPollComposer(); });
+  on('voice-cancel-btn', 'click', () => cancelVoiceRecording());
+  on('voice-send-btn',   'click', () => stopVoiceRecording());
+
+  on('sketch-close-btn', 'click', () => closeSketchComposer());
+  on('sketch-modal', 'click', e => { if (e.target.id === 'sketch-modal') closeSketchComposer(); });
+  on('sketch-clear-btn', 'click', () => clearSketch());
+  on('sketch-send-btn',  'click', () => sendSketch());
+  { const cv = $('sketch-canvas');
+    if (cv) {
+      cv.addEventListener('pointerdown', _sketchPointerDown);
+      cv.addEventListener('pointermove', _sketchPointerMove);
+      cv.addEventListener('pointerup',   _sketchPointerUp);
+      cv.addEventListener('pointerleave', _sketchPointerUp);
+    }
+    document.querySelectorAll('#sketch-colors .sketch-color').forEach(b => {
+      b.addEventListener('click', () => {
+        document.querySelectorAll('#sketch-colors .sketch-color').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        _sketchColor = b.dataset.color;
+      });
+    });
+  }
+
+  on('poll-close-btn', 'click', () => closePollComposer());
+  on('poll-modal', 'click', e => { if (e.target.id === 'poll-modal') closePollComposer(); });
+  on('poll-add-option-btn', 'click', () => _pollAddOption());
+  on('poll-send-btn', 'click', () => sendPoll());
   document.addEventListener('click', e => {
     if (!e.target.closest('.attach-wrap')) closeAttachTabs();
   });
@@ -7200,8 +7486,16 @@ function _wireAllHandlers() {
   // ── Member detail panel ──────────────────────────────────────────────────────
   on('member-detail-close-btn', 'click', () => closeMemberDetail());
   on('member-detail-modal', 'click', e => { if (e.target.id === 'member-detail-modal') closeMemberDetail(); });
+  // Full reload rather than re-invoking checkApprovalAndBoot(): at this point
+  // whatever actually hung (dead connection, a wedged promise) is unknown,
+  // and a reload is the one retry that's guaranteed to start clean instead
+  // of possibly re-entering the same stuck state.
+  on('splash-retry-btn', 'click', () => window.location.reload());
   on('msg-info-close-btn', 'click', () => closeMsgInfo());
   on('msg-info-modal', 'click', e => { if (e.target.id === 'msg-info-modal') closeMsgInfo(); });
+  on('audit-log-open-btn', 'click', () => { closeSettings(); openAuditLog(); });
+  on('audit-log-close-btn', 'click', () => closeAuditLog());
+  on('audit-log-modal', 'click', e => { if (e.target.id === 'audit-log-modal') closeAuditLog(); });
 
   // ── Settings modal ────────────────────────────────────────────────────────────
   on('settings-modal', 'click', e => closeModal(e));
@@ -7228,6 +7522,9 @@ function _wireAllHandlers() {
   const rotateBtn = document.querySelector('#rotate-key-row .btn-rotate-key');
   if (rotateBtn) rotateBtn.addEventListener('click', () => { rotateKey(); closeSettings(); });
 
+  const inviteRotateBtn = document.querySelector('#invite-rotate-row .btn-rotate-key');
+  if (inviteRotateBtn) inviteRotateBtn.addEventListener('click', () => { rotateInviteLink(); closeSettings(); });
+
   const saveBtn = document.querySelector('#settings-modal .btn-join');
   if (saveBtn) saveBtn.addEventListener('click', () => saveSettings());
 
@@ -7253,7 +7550,7 @@ Object.assign(window, {
   _wireAllHandlers,
   cancelJoinRequest, checkInviteCode, joinFromInvite, cancelInvite,
   handleLogout, openSettings, closeSettings, closeModal, saveSettings,
-  toggleSoundAlerts, toggleEnterToSend, toggleApprovalGate, rotateKey,
+  toggleSoundAlerts, toggleEnterToSend, toggleApprovalGate, rotateKey, rotateInviteLink,
   triggerPWAInstall, copyRoomCode, shareRoomLink, toggleSearch, doSearch,
   handleKey, handleTyping, clearReply,
   setRoomTtl, toggleSidebar, closeSidebar,
@@ -7291,6 +7588,256 @@ function toggleAttachTabs() {
 function closeAttachTabs() {
   document.getElementById('attach-tabs')?.classList.remove('open');
   document.getElementById('attach-btn')?.setAttribute('aria-expanded', 'false');
+}
+
+// ─── Voice note recording ───────────────────────────────────────────────────
+// Tap "Voice" to start, tap send to stop+encrypt+send (file-transfer.js's
+// sendVoiceNote, reusing the exact same encrypted pipeline as every other
+// file type), tap ✕ to discard. No hold-to-record gesture — a plain tap
+// toggle is far less fragile on mobile (no risk of losing the recording to
+// an accidental early release) and needs no extra touch-cancel handling.
+let _voiceRecorder = null, _voiceChunks = [], _voiceStream = null, _voiceStartedAt = 0, _voiceTimerId = null;
+
+function _voiceMimeType() {
+  const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+  for (const m of cands) if (window.MediaRecorder?.isTypeSupported?.(m)) return m;
+  return '';
+}
+
+async function startVoiceRecording() {
+  if (_voiceRecorder) return;
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    toast("Can't record audio", 'Your browser or this context doesn’t support it (needs HTTPS)', 'err');
+    return;
+  }
+  closeAttachTabs();
+  try {
+    _voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast('Microphone blocked', 'Allow microphone access to record a voice note', 'err');
+    return;
+  }
+  const mime = _voiceMimeType();
+  _voiceChunks = [];
+  _voiceRecorder = new MediaRecorder(_voiceStream, mime ? { mimeType: mime } : undefined);
+  _voiceRecorder.ondataavailable = e => { if (e.data?.size) _voiceChunks.push(e.data); };
+  _voiceRecorder.start();
+  _voiceStartedAt = Date.now();
+
+  document.querySelector('.attach-wrap')?.style && (document.querySelector('.attach-wrap').style.display = 'none');
+  document.querySelector('.msg-input-wrap')?.style && (document.querySelector('.msg-input-wrap').style.display = 'none');
+  $('send-btn') && ($('send-btn').style.display = 'none');
+  $('voice-record-bar') && ($('voice-record-bar').style.display = 'flex');
+
+  const tEl = $('voice-record-time');
+  const tick = () => {
+    const s = Math.floor((Date.now() - _voiceStartedAt) / 1000);
+    if (tEl) tEl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (s >= CONFIG.MAX_VOICE_SEC) { toast('Recording stopped', `Voice notes are capped at ${Math.round(CONFIG.MAX_VOICE_SEC / 60)} min`, 'warn'); stopVoiceRecording(true); return; }
+  };
+  tick();
+  _voiceTimerId = setInterval(tick, 500);
+}
+
+function _resetVoiceUI() {
+  clearInterval(_voiceTimerId); _voiceTimerId = null;
+  document.querySelector('.attach-wrap') && (document.querySelector('.attach-wrap').style.display = '');
+  document.querySelector('.msg-input-wrap') && (document.querySelector('.msg-input-wrap').style.display = '');
+  $('send-btn') && ($('send-btn').style.display = '');
+  $('voice-record-bar') && ($('voice-record-bar').style.display = 'none');
+  _voiceStream?.getTracks().forEach(t => t.stop());
+  _voiceStream = null; _voiceRecorder = null; _voiceChunks = [];
+}
+
+function cancelVoiceRecording() {
+  if (!_voiceRecorder) return;
+  try { _voiceRecorder.stop(); } catch {}
+  _resetVoiceUI();
+}
+
+// ─── Sketch composer ─────────────────────────────────────────────────────────
+// A small finger-drawn canvas sent as its own message type. Reuses the exact
+// image pipeline (file-transfer.js's sendSketch mirrors sendVoiceNote, which
+// itself mirrors handleFileAttach's non-image path) — a PNG export of a
+// simple line drawing is tiny, so this stays just as "cheap" as the other
+// media types without needing any dedicated infrastructure.
+let _sketchCtx = null, _sketchDrawing = false, _sketchColor = '#eef3f3', _sketchLast = null;
+
+function _sketchResizeCanvas() {
+  const cv = $('sketch-canvas'); if (!cv) return;
+  const rect = cv.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const needW = Math.round(rect.width * dpr), needH = Math.round(rect.height * dpr);
+  if (cv.width !== needW || cv.height !== needH) {
+    // Canvas resize clears its bitmap — only do it when the on-screen size
+    // actually changed (e.g. first open), never mid-drawing.
+    cv.width = needW; cv.height = needH;
+    _sketchCtx = cv.getContext('2d');
+    _sketchCtx.fillStyle = '#1b2224'; _sketchCtx.fillRect(0, 0, cv.width, cv.height);
+    _sketchCtx.lineCap = 'round'; _sketchCtx.lineJoin = 'round';
+  }
+}
+
+function openSketchComposer() {
+  const overlay = $('sketch-modal'); if (!overlay) return;
+  overlay.style.display = 'flex';
+  // Canvas needs real layout size before sizing its drawing buffer — wait a
+  // frame for the modal's display:flex to actually take effect.
+  requestAnimationFrame(_sketchResizeCanvas);
+}
+function closeSketchComposer() { const o = $('sketch-modal'); if (o) o.style.display = 'none'; }
+
+function _sketchPointerPos(e) {
+  const cv = $('sketch-canvas'); const rect = cv.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  return { x: (e.clientX - rect.left) * dpr, y: (e.clientY - rect.top) * dpr };
+}
+function _sketchPointerDown(e) {
+  if (!_sketchCtx) return;
+  _sketchDrawing = true;
+  _sketchLast = _sketchPointerPos(e);
+  $('sketch-canvas')?.setPointerCapture?.(e.pointerId);
+}
+function _sketchPointerMove(e) {
+  if (!_sketchDrawing || !_sketchCtx) return;
+  const p = _sketchPointerPos(e);
+  _sketchCtx.strokeStyle = _sketchColor;
+  _sketchCtx.lineWidth = Math.min(window.devicePixelRatio || 1, 2) * 3.5;
+  _sketchCtx.beginPath();
+  _sketchCtx.moveTo(_sketchLast.x, _sketchLast.y);
+  _sketchCtx.lineTo(p.x, p.y);
+  _sketchCtx.stroke();
+  _sketchLast = p;
+}
+function _sketchPointerUp() { _sketchDrawing = false; }
+
+function clearSketch() {
+  if (!_sketchCtx) return;
+  const cv = $('sketch-canvas');
+  _sketchCtx.fillStyle = '#1b2224'; _sketchCtx.fillRect(0, 0, cv.width, cv.height);
+}
+
+function sendSketch() {
+  const cv = $('sketch-canvas'); if (!cv) return;
+  cv.toBlob(blob => {
+    if (!blob) return;
+    closeSketchComposer();
+    _loadFileTransfer().then(ft => ft.sendSketch(blob)).catch(() => {});
+  }, 'image/png');
+}
+
+// ─── Poll composer ───────────────────────────────────────────────────────────
+// Content (question + option labels) is encrypted the exact same way a plain
+// text message is (enc()/dec() — same room key, same size budget) rather than
+// going through file-transfer.js's byte pipeline, since it's just a small
+// piece of structured text. Votes are NOT encrypted: they live in a plain
+// `votes: {uid: optionIndex}` map on the message doc so every member's client
+// can tally and render results live without re-deriving anything, and so
+// firestore.rules can enforce "only your own key, only an option index" on
+// the update (see isMemberMessageUpdate()) — the same shape reactions already
+// use. Anyone in the room can see who picked what from the room's own message
+// history already (sender names are never hidden), so this isn't a change to
+// MIUT's privacy model, just the same openness reactions already have.
+const MIUT_POLL_MAX_OPTIONS = 8;
+
+function _pollAddOption() {
+  const wrap = $('poll-options'); if (!wrap) return;
+  if (wrap.children.length >= MIUT_POLL_MAX_OPTIONS) { toast('Poll', `Up to ${MIUT_POLL_MAX_OPTIONS} options`, 'warn'); return; }
+  const row = document.createElement('div');
+  row.className = 'poll-option-row';
+  row.innerHTML = `<input class="poll-option-input" type="text" maxlength="80" placeholder="Option ${wrap.children.length + 1}" autocomplete="off" />
+    <button type="button" class="poll-option-remove" aria-label="Remove option">✕</button>`;
+  row.querySelector('.poll-option-remove').addEventListener('click', () => {
+    if (wrap.children.length > 2) row.remove();
+  });
+  wrap.appendChild(row);
+}
+
+function openPollComposer() {
+  const overlay = $('poll-modal'); if (!overlay) return;
+  $('poll-question').value = '';
+  const wrap = $('poll-options');
+  wrap.innerHTML = `<div class="poll-option-row"><input class="poll-option-input" type="text" maxlength="80" placeholder="Option 1" autocomplete="off" /></div>
+    <div class="poll-option-row"><input class="poll-option-input" type="text" maxlength="80" placeholder="Option 2" autocomplete="off" /></div>`;
+  overlay.style.display = 'flex';
+  setTimeout(() => $('poll-question')?.focus(), 50);
+}
+function closePollComposer() { const o = $('poll-modal'); if (o) o.style.display = 'none'; }
+
+async function sendPoll() {
+  const question = $('poll-question')?.value.trim();
+  const options = Array.from(document.querySelectorAll('#poll-options .poll-option-input'))
+    .map(el => el.value.trim()).filter(Boolean);
+  if (!question) { toast('Poll needs a question', '', 'warn'); return; }
+  if (options.length < 2) { toast('Add at least 2 options', '', 'warn'); return; }
+  if (!checkSendRateLimit()) return;
+  try {
+    const payload = JSON.stringify({ q: question, o: options });
+    const encrypted = await enc(payload, state.roomCode);
+    const fts = Date.now();
+    await db.collection('rooms').doc(state.roomCode).collection('messages').add({
+      type: 'poll', enc: encrypted, votes: {},
+      senderId: state.me.id, senderName: state.me.name, senderColor: state.me.color,
+      ts: fts, createdAt: ts_now(),
+    });
+    closePollComposer();
+    playSound('send');
+    _notifyRoomOfNewMessage();
+    track('poll_sent');
+  } catch (e) { errToast('Couldn’t send that poll', e); }
+}
+
+// Tapping an option toggles your vote: tapping your current pick again
+// clears it (so you're never stuck locked into a first tap), tapping a
+// different one switches it — a single `votes.{uid}` write either way.
+async function votePoll(docId, optIdx, current) {
+  if (!state.roomCode || !state.me?.id) return;
+  const next = current === optIdx ? firebase.firestore.FieldValue.delete() : optIdx;
+  try {
+    await db.collection('rooms').doc(state.roomCode).collection('messages').doc(docId)
+      .update({ [`votes.${state.me.id}`]: next });
+  } catch (e) { errToast('Couldn’t record your vote', e); }
+}
+
+// Shared by renderMsg() (first paint) and patchMsg() (live vote updates) so
+// the two can never drift into rendering a poll's tally differently.
+function _renderPollBody(docId, q, options, votes) {
+  votes = votes || {};
+  const counts = options.map((_, i) => 0);
+  let total = 0;
+  for (const uid in votes) {
+    const idx = votes[uid];
+    if (Number.isInteger(idx) && counts[idx] !== undefined) { counts[idx]++; total++; }
+  }
+  const myVote = votes[state.me?.id];
+  const rows = options.map((opt, i) => {
+    const pct = total ? Math.round((counts[i] / total) * 100) : 0;
+    const voted = myVote === i;
+    return `<div class="msg-poll-opt${voted ? ' voted' : ''}" data-opt="${i}" data-doc="${esc(docId)}">
+      <div class="msg-poll-opt-fill" style="width:${pct}%"></div>
+      <span class="msg-poll-opt-label">${voted ? '✓ ' : ''}${esc(opt)}</span>
+      <span class="msg-poll-opt-pct">${total ? pct + '%' : ''}</span>
+    </div>`;
+  }).join('');
+  return `<div class="msg-poll">
+    <div class="msg-poll-q">${esc(q)}</div>
+    ${rows}
+    <div class="msg-poll-total">${total} vote${total === 1 ? '' : 's'}</div>
+  </div>`;
+}
+
+function stopVoiceRecording(_autoStopped) {
+  if (!_voiceRecorder) return;
+  const durationSec = (Date.now() - _voiceStartedAt) / 1000;
+  const mime = _voiceRecorder.mimeType || 'audio/webm';
+  const rec = _voiceRecorder;
+  rec.onstop = () => {
+    const blob = new Blob(_voiceChunks, { type: mime });
+    _resetVoiceUI();
+    if (durationSec < 1) { toast('Too short', 'Hold the recording a little longer', 'warn'); return; }
+    _loadFileTransfer().then(ft => ft.sendVoiceNote(blob, durationSec)).catch(() => {});
+  };
+  try { rec.stop(); } catch { _resetVoiceUI(); }
 }
 
 function _lazyModule(importer, label) {

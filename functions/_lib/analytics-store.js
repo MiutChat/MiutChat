@@ -46,7 +46,7 @@ const ENUMS = {
   ttl:    ['off', 's30', 'm5', 'h1', 'h24', 'd7'],
   kind:   ['new', 'rejoin', 'pending'],
   why:    ['not_found', 'expired', 'blocked', 'declined'],
-  ft:     ['image', 'video', 'file'],
+  ft:     ['image', 'video', 'file', 'voice', 'sketch'],
   plat:   ['android', 'ios', 'windows', 'mac', 'linux', 'chromeos'],
   mode:   ['pwa', 'browser'],
   rating: ['r1', 'r2', 'r3', 'r4', 'r5'],
@@ -69,13 +69,14 @@ export const CLIENT_EVENTS = {
   join_failed:   ['why'],
   message_sent:  [],
   file_sent:     ['ft'],
+  poll_sent:     [],
   app_open:      ['plat', 'mode', 'ver', 'lang'],
   pwa_installed: [],
   push_enabled:  [],
   feedback:      ['rating'],
 };
 /** Events only the server records (a browser can't send these). */
-export const SERVER_EVENTS = new Set(['rooms_wiped', 'messages_expired']);
+export const SERVER_EVENTS = new Set(['rooms_wiped', 'messages_expired', 'report_filed', 'message_auto_hidden']);
 
 const SEGMENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_N = 10;

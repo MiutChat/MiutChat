@@ -98,9 +98,33 @@ service cloud.firestore {
     }
 
     function isMemberMessageUpdate() {
-      return changedKeys().hasOnly(['readBy', 'reactions', 'replyTo'])
+      return changedKeys().hasOnly(['readBy', 'reactions', 'replyTo', 'votes'])
         && request.resource.data.get('readBy', {}).diff(resource.data.get('readBy', {})).affectedKeys().hasOnly([request.auth.uid])
         && request.resource.data.get('reactions', {}).diff(resource.data.get('reactions', {})).affectedKeys().size() <= 1
+        // Poll voting — same one-key-at-a-time shape as reactions above, but
+        // scoped to messages that were actually created as a poll (never lets
+        // 'votes' get added to an ordinary text/file message), and the vote
+        // itself must be a plain option index, not arbitrary data. The voter
+        // clearing their own vote (app.js's votePoll() un-vote path) deletes
+        // their key from the map entirely rather than writing a value, so
+        // that case is checked separately — indexing a map key that was just
+        // removed would otherwise error out the whole rule instead of simply
+        // evaluating false.
+        && (
+          !('votes' in changedKeys())
+          || (
+            resource.data.get('type', null) == 'poll'
+            && request.resource.data.votes.diff(resource.data.get('votes', {})).affectedKeys().hasOnly([request.auth.uid])
+            && (
+              !(request.auth.uid in request.resource.data.votes)
+              || (
+                request.resource.data.votes[request.auth.uid] is int
+                && request.resource.data.votes[request.auth.uid] >= 0
+                && request.resource.data.votes[request.auth.uid] < 10
+              )
+            )
+          )
+        )
         && (
           !('replyTo' in changedKeys())
           || (
@@ -192,7 +216,7 @@ service cloud.firestore {
           )
           || (
             isRoomManager(roomCode)
-            && changedKeys().hasOnly(['approvalRequired', 'inactivityTtlMs', 'msgTtlMs', 'epoch', 'blockedUsers', 'emptyAt', 'autoDeleteAt', 'lastActivity'])
+            && changedKeys().hasOnly(['approvalRequired', 'inactivityTtlMs', 'msgTtlMs', 'epoch', 'inviteEpoch', 'blockedUsers', 'emptyAt', 'autoDeleteAt', 'lastActivity'])
             && autoDeleteNotPast()
           )
         );
@@ -305,6 +329,35 @@ service cloud.firestore {
           );
 
         allow delete: if isSignedIn() && (request.auth.uid == memberId || isRoomAdmin(roomCode) || roomAutoExpired(roomCode));
+      }
+
+      // Durable record of moderation actions (_logModeration() in app.js).
+      // Readable by anyone who can act as a moderator in this room — the
+      // same isRoomManager() tier gated client-side by _canManage() — so a
+      // manager can see what fellow managers/admins have done, not just the
+      // room creator. Append-only: no update or delete is ever allowed, by
+      // anyone, including the admin who performed the logged action —
+      // that's what makes it an audit log rather than just another list a
+      // moderator could quietly edit.
+      match /auditLog/{entryId} {
+        allow read: if isRoomManager(roomCode);
+
+        allow create: if isRoomManager(roomCode)
+          && request.resource.data.keys().hasOnly(['action','actorUid','actorName','targetUid','targetName','createdAt'])
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.action in ['blocked','declined','promoted','demoted','msg_deleted']
+          && request.resource.data.actorName is string
+          && request.resource.data.actorName.size() <= 100
+          && (request.resource.data.targetUid   == null || (request.resource.data.targetUid   is string && request.resource.data.targetUid.size()   <= 200))
+          && (request.resource.data.targetName  == null || (request.resource.data.targetName  is string && request.resource.data.targetName.size()  <= 100))
+          && request.resource.data.createdAt == request.time;
+
+        allow update: if false;
+        // Matches members/typing's delete rule — an admin manually wiping a
+        // room (wipeRoom() in app.js) needs to clear this subcollection too,
+        // not just the automatic-expiry cleanup path, or it would be left
+        // behind as an orphan every time a room is deleted on purpose.
+        allow delete: if isSignedIn() && (isRoomAdmin(roomCode) || roomAutoExpired(roomCode));
       }
 
       match /typing/{typingId} {
