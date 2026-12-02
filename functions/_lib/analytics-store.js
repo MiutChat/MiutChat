@@ -47,6 +47,7 @@ const ENUMS = {
   kind:   ['new', 'rejoin', 'pending'],
   why:    ['not_found', 'expired', 'blocked', 'declined'],
   ft:     ['image', 'video', 'file', 'voice', 'sketch'],
+  live:   ['true', 'false'],
   plat:   ['android', 'ios', 'windows', 'mac', 'linux', 'chromeos'],
   mode:   ['pwa', 'browser'],
   rating: ['r1', 'r2', 'r3', 'r4', 'r5'],
@@ -56,7 +57,7 @@ const enumDim = name => raw => {
   return ENUMS[name].includes(v) ? v : 'other';
 };
 const DIMS = {
-  ttl: enumDim('ttl'), kind: enumDim('kind'), why: enumDim('why'), ft: enumDim('ft'),
+  ttl: enumDim('ttl'), kind: enumDim('kind'), why: enumDim('why'), ft: enumDim('ft'), live: enumDim('live'),
   plat: enumDim('plat'), mode: enumDim('mode'), rating: enumDim('rating'),
   ver:  raw => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,4})$/.exec(String(raw ?? '')); return m ? `v${m[1]}_${m[2]}_${m[3]}` : 'other'; },
   lang: raw => { const m = /^[a-z]{2,3}/i.exec(String(raw ?? '')); return m ? m[0].toLowerCase() : 'other'; },
@@ -70,6 +71,7 @@ export const CLIENT_EVENTS = {
   message_sent:  [],
   file_sent:     ['ft'],
   poll_sent:     [],
+  location_sent: ['live'],
   app_open:      ['plat', 'mode', 'ver', 'lang'],
   pwa_installed: [],
   push_enabled:  [],

@@ -663,6 +663,37 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .sketch-actions{display:flex;gap:10px;width:100%;justify-content:space-between}
 .sketch-actions .send-btn{position:static}
 
+/* ─── Photo editor (crop + sketch-over-photo) ───────────────────────────── */
+.photo-edit-body{align-items:center;gap:10px}
+.pe-modes{display:flex;gap:8px;width:100%}
+.pe-mode-btn{flex:1;padding:8px;border-radius:var(--r);background:var(--bg3);border:1px solid var(--border);color:var(--text2);font-family:var(--fui);font-size:.62rem;font-weight:700;letter-spacing:1.2px;cursor:pointer;transition:background var(--fast) ease,color var(--fast) ease,border-color var(--fast) ease}
+.pe-mode-btn.active{background:var(--teal-dim);color:var(--teal);border-color:var(--teal-b)}
+.pe-hint{font-size:.66rem;color:var(--text2);margin:0;text-align:center}
+.photo-edit-canvas-wrap{position:relative;max-width:100%;line-height:0;border-radius:14px;overflow:hidden;background:#000}
+.pe-canvas{display:block;touch-action:none}
+.pe-canvas-draw,.pe-canvas-mask{position:absolute;inset:0}
+.pe-canvas-draw{cursor:crosshair}
+.pe-canvas-mask{cursor:grab}
+.pe-color{width:26px;height:26px;border-radius:50%;border:2px solid transparent;cursor:pointer;transition:transform var(--fast) var(--spring)}
+.pe-color.active{border-color:var(--teal);transform:scale(1.12)}
+.pe-actions{flex-wrap:wrap}
+.pe-actions .send-btn{position:static;margin-left:auto}
+
+/* ─── Location sharing ───────────────────────────────────────────────────── */
+.location-body{align-items:stretch;gap:12px}
+.location-once-btn{width:100%}
+.location-live-label{font-size:.66rem;color:var(--text2);text-align:center}
+#location-live-opts{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.msg-location-wrap{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.msg-location{display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit;background:var(--bg3);border:1px solid var(--border);border-radius:14px;padding:10px 12px;max-width:220px}
+.msg-loc-pin{width:36px;height:36px;border-radius:50%;background:var(--teal-dim);display:flex;align-items:center;justify-content:center;flex-shrink:0;color:var(--teal)}
+.msg-loc-info{display:flex;flex-direction:column;gap:2px;min-width:0}
+.msg-loc-status{font-size:.72rem;font-weight:700;display:flex;align-items:center;gap:6px;color:var(--text)}
+.msg-loc-coords{font-size:.62rem;color:var(--text2);font-family:var(--fmono)}
+.msg-loc-dot{width:7px;height:7px;border-radius:50%;background:var(--danger);display:inline-block;animation:voice-rec-pulse 1.4s ease-in-out infinite;flex-shrink:0}
+.msg-loc-stop-btn{padding:5px 12px;border-radius:10px;background:var(--bg2);border:1px solid var(--border);color:var(--text2);font-family:var(--fui);font-size:.6rem;font-weight:700;letter-spacing:.8px;cursor:pointer}
+.msg-loc-stop-btn:active{background:var(--bg3)}
+
 .poll-question-input{width:100%;background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);padding:11px 14px;color:var(--text);font-size:.85rem;margin-bottom:10px}
 .poll-options{display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
 .poll-option-row{display:flex;align-items:center;gap:6px}

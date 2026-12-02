@@ -302,6 +302,24 @@ const _selectedIds = new Set(); // docId set
 
 let _unreadCount     = 0;
 
+/**
+ * Single place that changes _unreadCount — keeps the tab title, the PWA
+ * home-screen/taskbar icon badge (Badging API), and the in-app scroll-FAB
+ * badge all in sync, so adding a future unread-count consumer can't
+ * forget one of them the way three separate inline mutations could.
+ * setAppBadge/clearAppBadge are feature-detected (only installed PWAs on
+ * a browser that supports it get the icon badge — Android Chrome does;
+ * this silently no-ops everywhere else) and best-effort: a rejected
+ * promise here must never surface as an error to the person chatting.
+ */
+function _setUnreadCount(n) {
+  _unreadCount = n;
+  document.title = n > 0 && document.hidden ? `(${n}) MIUT` : 'MIUT';
+  if (navigator.setAppBadge) {
+    (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
+  }
+}
+
 function openIDB() {
   if (_idb) return Promise.resolve(_idb);
   return new Promise((res, rej) => {
@@ -417,6 +435,11 @@ async function loadCached(room) {
   } catch { return []; }
 }
 async function clearCacheForRoom(room) {
+  // A room's unsent draft must not outlive the room (leave / expiry / removal all come through here).
+  try {
+    const d = JSON.parse(sessionStorage.getItem('miut_drafts') || '{}') || {};
+    if (d[room]) { delete d[room]; sessionStorage.setItem('miut_drafts', JSON.stringify(d)); }
+  } catch {}
   try {
     const idb     = await openIDB();
     const records = await loadCached(room);
@@ -2116,6 +2139,7 @@ function bootApp() {
   startRoomListener();
   startHeartbeat();
   initScrollFab();
+  _restoreDraft();
   toast('Joined room · ' + state.roomCode, 'Share this code to invite others', 'ok');
 }
 
@@ -3726,8 +3750,7 @@ export function startChatListeners() {
           // case) and the red badge on the scroll-to-bottom FAB (either
           // case), so scrolling up in an open tab still shows you missed
           // something, not just switching away entirely.
-          if (!_wasNearBottom || document.hidden) _unreadCount++;
-          if (document.hidden) document.title = `(${_unreadCount}) MIUT`;
+          if (!_wasNearBottom || document.hidden) _setUnreadCount(_unreadCount + 1);
           if (!_wasNearBottom) showScrollFab();
         }
       }
@@ -4678,8 +4701,7 @@ document.addEventListener('visibilitychange', () => {
   clearTimeout(_hideOfflineTimer);
   db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id)
     .update({ online: true, lastSeen: ts_now() }).catch(() => {});
-  _unreadCount = 0;
-  document.title = 'MIUT';
+  _setUnreadCount(0);
   if (!_hiddenAt || Date.now() - _hiddenAt >= _LISTENER_REBUILD_AFTER_MS || !_unsubMsgs) {
     stopChatListeners(); startChatListeners();
   }
@@ -4733,6 +4755,7 @@ async function sendMessage() {
   input.value = ''; input.style.height = 'auto';
   updateActionBtn();
   clearMyTyping();
+  _clearDraft();
 
   const ts_client = Date.now();
 
@@ -5087,6 +5110,72 @@ function handleKey(e) {
   }
 }
 
+// Unsent text is PLAINTEXT. It lives in sessionStorage (gone when the tab closes), never localStorage, which would
+// keep it on the device indefinitely in an E2EE app — see docs/IDEAS.md "Draft recovery per room".
+const _DRAFT_KEY = 'miut_drafts';
+const _DRAFT_MAX = 20; // bounded — most-recently-edited rooms only, never unbounded growth
+let _draftSaveTimer = null;
+
+function _readDrafts() {
+  try { return JSON.parse(sessionStorage.getItem(_DRAFT_KEY) || '{}') || {}; } catch { return {}; }
+}
+
+/**
+ * Debounced (400ms) per-room draft save, so a typed-but-unsent message
+ * survives a reload, a tab close, or switching rooms — not lost the way a
+ * browser's native "leave page" behavior would lose it. Keyed by room code,
+ * capped to the _DRAFT_MAX most recently touched rooms so a person who
+ * passes through many rooms over time doesn't grow this unboundedly.
+ */
+function _saveDraftDebounced() {
+  clearTimeout(_draftSaveTimer);
+  _draftSaveTimer = setTimeout(() => {
+    // Skip while editing an existing message — the compose box is reused
+    // for that, and edit-in-progress text is not a draft of a new message;
+    // saving it here would let an abandoned/cancelled edit reappear later
+    // as if it were one.
+    if (!state.roomCode || _editingDocId) return;
+    const text = $('msg-input')?.value || '';
+    try {
+      const all = _readDrafts();
+      if (text) all[state.roomCode] = { text, ts: Date.now() };
+      else delete all[state.roomCode];
+      const keys = Object.keys(all);
+      if (keys.length > _DRAFT_MAX) {
+        keys.sort((a, b) => (all[a].ts || 0) - (all[b].ts || 0));
+        for (let i = 0; i < keys.length - _DRAFT_MAX; i++) delete all[keys[i]];
+      }
+      sessionStorage.setItem(_DRAFT_KEY, JSON.stringify(all));
+    } catch {}
+  }, 400);
+}
+
+/** Restores this room's saved draft into the compose box, if any — called
+ *  once on room entry. Resizes the box and updates the send-button state
+ *  to match (same visual effect as handleTyping()), but deliberately does
+ *  NOT go through handleTyping() itself: that also broadcasts a "typing…"
+ *  write, and a restored draft the person hasn't actually touched yet
+ *  shouldn't announce them as typing to everyone else in the room. */
+function _restoreDraft() {
+  if (!state.roomCode) return;
+  const saved = _readDrafts()[state.roomCode];
+  const input = $('msg-input');
+  if (!saved?.text || !input) return;
+  input.value = saved.text;
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+  updateActionBtn();
+}
+
+/** Clears this room's saved draft — called once its text is actually sent. */
+function _clearDraft() {
+  if (!state.roomCode) return;
+  try {
+    const all = _readDrafts();
+    if (all[state.roomCode]) { delete all[state.roomCode]; sessionStorage.setItem(_DRAFT_KEY, JSON.stringify(all)); }
+  } catch {}
+}
+
 function handleTyping(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 120) + 'px';
@@ -5138,6 +5227,14 @@ function setReply(senderName, text, docId, mediaType, fileName) {
     const label = isPdf ? 'PDF' : 'File';
     const fname = fileName ? ': ' + (fileName.length > 22 ? fileName.slice(0, 22) + '…' : fileName) : '';
     rtext.innerHTML = `<span class="rq-media-inline"><svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M4 4a2 2 0 012-2h5l5 5v9a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" stroke="currentColor" stroke-width="1.4"/><path d="M11 2v5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg> ${esc(label)}${esc(fname)}</span>`;
+  } else if (mediaType === 'voice') {
+    rtext.innerHTML = `<span class="rq-media-inline">${_MIUT_RQ_ICONS.voice} Voice message</span>`;
+  } else if (mediaType === 'sketch') {
+    rtext.innerHTML = `<span class="rq-media-inline">${_MIUT_RQ_ICONS.sketch} Sketch</span>`;
+  } else if (mediaType === 'poll') {
+    rtext.innerHTML = `<span class="rq-media-inline">${_MIUT_RQ_ICONS.poll} Poll</span>`;
+  } else if (mediaType === 'location') {
+    rtext.innerHTML = `<span class="rq-media-inline">${_MIUT_RQ_ICONS.location} Location</span>`;
   } else {
     const shown = maskSpoilers(text);
     rtext.textContent = shown.length > 80 ? shown.slice(0, 80) + '…' : shown;
@@ -5147,6 +5244,16 @@ function setReply(senderName, text, docId, mediaType, fileName) {
   requestAnimationFrame(() => bar.classList.add('visible'));
   $('msg-input')?.focus();
 }
+
+// Small inline icons shared by the reply-compose preview (setReply, above)
+// and the quoted-reply rendered inside an already-sent message (renderMsg's
+// replyTo.mediaType switch, below) — kept in one place so both stay in sync.
+const _MIUT_RQ_ICONS = {
+  voice:    '<svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M10 3a2.4 2.4 0 00-2.4 2.4v4.8a2.4 2.4 0 004.8 0V5.4A2.4 2.4 0 0010 3z" stroke="currentColor" stroke-width="1.4"/><path d="M5.6 9.8a4.4 4.4 0 008.8 0M10 14.2v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  sketch:   '<svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M4 16l.7-2.8L13.4 4.6a1.3 1.3 0 011.9 0l.9.9a1.3 1.3 0 010 1.9L7.5 16l-3.5.7z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+  poll:     '<svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M5 15v-3M10 15V7M15 15v-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M3 17h14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  location: '<svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M10 17s5-4.5 5-8.3A5 5 0 000 8.7C0 12.5 5 17 5 17z" stroke="currentColor" stroke-width="1.4" transform="translate(5)"/></svg>',
+};
 // sw-bridge.js (a separate <script>) calls this from the notification
 // "Reply" action to set up the same quoted-reply bar as swiping a bubble
 // does — see the window.state/window.db comment earlier in this file for
@@ -5340,7 +5447,19 @@ export async function renderMsg(data, docId, insertBeforeEl) {
       const label = isPdf ? 'PDF' : 'File';
       const fname = data.replyTo.fileName ? ': ' + esc(data.replyTo.fileName.length > 20 ? data.replyTo.fileName.slice(0, 20) + '…' : data.replyTo.fileName) : '';
       rqContent = `<div class="rq-media"><svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M4 4a2 2 0 012-2h5l5 5v9a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" stroke="currentColor" stroke-width="1.4"/><path d="M11 2v5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg> ${label}${fname}</div>`;
+    } else if (mt === 'voice') {
+      rqContent = `<div class="rq-media">${_MIUT_RQ_ICONS.voice} Voice message</div>`;
+    } else if (mt === 'sketch') {
+      rqContent = `<div class="rq-media">${_MIUT_RQ_ICONS.sketch} Sketch</div>`;
+    } else if (mt === 'poll') {
+      rqContent = `<div class="rq-media">${_MIUT_RQ_ICONS.poll} Poll</div>`;
+    } else if (mt === 'location') {
+      rqContent = `<div class="rq-media">${_MIUT_RQ_ICONS.location} Location</div>`;
     } else {
+      // Plain text (or an older message whose mediaType wasn't recorded) —
+      // enc here is the quoted message's own TEXT payload, never poll/
+      // location's structured JSON (those are handled above), so a plain
+      // dec() is correct and safe only in this branch.
       const qText = data.replyTo.enc ? (await _screenIncomingText(await dec(data.replyTo.enc, state.roomCode, data.senderId))).text : '';
       const qShown = maskSpoilers(qText);
       rqContent = `<div class="rq-text">${esc(qShown.length > 60 ? qShown.slice(0, 60) + '…' : qShown)}</div>`;
@@ -5369,6 +5488,11 @@ export async function renderMsg(data, docId, insertBeforeEl) {
       const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
       bubble = _renderPollBody(docId, parsed.q, parsed.o, data.votes);
     } catch { bubble = `<div class="msg-media-err">Poll unavailable</div>`; }
+  } else if (data.type === 'location') {
+    try {
+      const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
+      bubble = _renderLocationBody(parsed.lat, parsed.lng, data, isMine);
+    } catch { bubble = `<div class="msg-media-err">Location unavailable</div>`; }
   }
 
   const senderLine = !isMine
@@ -5423,7 +5547,9 @@ export async function renderMsg(data, docId, insertBeforeEl) {
     e.stopPropagation();
     if (plainText !== null) {
       setReply(data.senderName || 'Someone', plainText, wrap.dataset.docId);
-    } else if (data.type === 'image' || data.type === 'video' || data.type === 'file') {
+    } else if (data.type && data.type !== 'system') {
+      // Every non-text type (image/video/file/voice/sketch/poll/location) —
+      // setReply's own mediaType switch (above) knows how to label each one.
       setReply(data.senderName || 'Someone', '', wrap.dataset.docId, data.type, data.fileName);
     }
   });
@@ -5485,6 +5611,12 @@ export async function renderMsg(data, docId, insertBeforeEl) {
         const current = data.votes?.[state.me?.id];
         votePoll(docId, Number(optEl.dataset.opt), current);
       });
+    });
+  }
+  if (data.type === 'location') {
+    wrap.querySelector('.msg-loc-stop-btn')?.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      stopLiveLocation(docId);
     });
   }
 
@@ -5812,6 +5944,24 @@ async function patchMsg(id, data) {
         bubble.innerHTML = _renderPollBody(id, parsed.q, parsed.o, data.votes);
         bubble.querySelectorAll('.msg-poll-opt').forEach(optEl => {
           optEl.addEventListener('click', () => votePoll(id, Number(optEl.dataset.opt), data.votes?.[state.me?.id]));
+        });
+      } catch {}
+    }
+  }
+  // A live location ticks its position (and eventually its `live` flag) via
+  // plain .update() calls from the sharer's own watchPosition callback — see
+  // startLiveLocation below — so every other member sees it move here the
+  // same way an edited text message or a poll re-tally shows up.
+  if (data.type === 'location') {
+    const bubble = wrapEl.querySelector('.msg-bubble');
+    if (bubble) {
+      try {
+        const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
+        const isMine = data.senderId === state.me?.id;
+        bubble.innerHTML = _renderLocationBody(parsed.lat, parsed.lng, data, isMine);
+        bubble.querySelector('.msg-loc-stop-btn')?.addEventListener('click', e => {
+          e.preventDefault(); e.stopPropagation();
+          stopLiveLocation(id);
         });
       } catch {}
     }
@@ -6569,8 +6719,7 @@ function initScrollFab() {
       const fromBottom = area.scrollHeight - area.scrollTop - area.clientHeight;
       if (fromBottom < 60) {
         hideScrollFab();
-        _unreadCount = 0;
-        document.title = 'MIUT';
+        _setUnreadCount(0);
         _markVisibleAsRead();
       } else if (fromBottom > 120) {
         showScrollFab();
@@ -6593,8 +6742,7 @@ export function scrollBottom() {
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches || dist > a.clientHeight * 1.5;
     a.scrollTo({ top: a.scrollHeight, behavior: calm ? 'auto' : 'smooth' });
     hideScrollFab();
-    _unreadCount = 0;
-    document.title = 'MIUT';
+    _setUnreadCount(0);
   });
 }
 
@@ -7695,7 +7843,7 @@ function _wireAllHandlers() {
 
   // ── Message input ─────────────────────────────────────────────────────────────
   on('msg-input', 'keydown', e => handleKey(e));
-  on('msg-input', 'input',   e => handleTyping(e.target));
+  on('msg-input', 'input',   e => { handleTyping(e.target); _saveDraftDebounced(); });
 
   // ── Attach button → horizontal Camera/Photo/Video/File tab menu ────────────────
   on('attach-btn', 'click', e => { e.stopPropagation(); toggleAttachTabs(); });
@@ -7733,15 +7881,59 @@ function _wireAllHandlers() {
   on('poll-modal', 'click', e => { if (e.target.id === 'poll-modal') closePollComposer(); });
   on('poll-add-option-btn', 'click', () => _pollAddOption());
   on('poll-send-btn', 'click', () => sendPoll());
+
+  on('attach-location', 'click', () => { closeAttachTabs(); openLocationComposer(); });
+  on('location-close-btn', 'click', () => closeLocationComposer());
+  on('location-modal', 'click', e => { if (e.target.id === 'location-modal') closeLocationComposer(); });
+  on('location-once-btn', 'click', () => sendStaticLocation());
+  document.querySelectorAll('#location-live-opts .ttl-opt').forEach(btn => {
+    btn.addEventListener('click', () => startLiveLocation(Number(btn.dataset.ms)));
+  });
   document.addEventListener('click', e => {
     if (e.target.id === 'attach-scrim' || !e.target.closest('.attach-wrap')) closeAttachTabs();
   });
 
   // ── File inputs ───────────────────────────────────────────────────────────────
-  on('file-input-camera', 'change', async e => { try { (await _loadFileTransfer()).handleFileAttach(e); } catch {} });
-  on('file-input-photo', 'change', async e => { try { (await _loadFileTransfer()).handleFileAttach(e); } catch {} });
+  // Camera/photo picks route through the in-app photo editor (crop + draw)
+  // first, rather than straight to handleFileAttach — see _interceptImagePick
+  // and openPhotoEditor below. Video/file attachments are unaffected.
+  on('file-input-camera', 'change', e => _interceptImagePick(e));
+  on('file-input-photo', 'change', e => _interceptImagePick(e));
   on('file-input-video', 'change', async e => { try { (await _loadFileTransfer()).handleFileAttach(e); } catch {} });
   on('file-input-file', 'change', async e => { try { (await _loadFileTransfer()).handleFileAttach(e); } catch {} });
+
+  // ── Photo editor (crop + sketch-over-photo) ──────────────────────────────────
+  on('photo-edit-close-btn', 'click', () => closePhotoEditor());
+  on('photo-edit-skip-btn',  'click', () => skipPhotoEdit());
+  on('photo-edit-send-btn',  'click', () => sendPhotoEdit());
+  on('photo-edit-reset-crop-btn', 'click', () => {
+    _peCrop = { x: 0, y: 0, w: _peCanvasW, h: _peCanvasH };
+    _peRenderCropOverlay();
+  });
+  on('photo-edit-clear-draw-btn', 'click', () => { _peDrawCtx?.clearRect(0, 0, _peCanvasW, _peCanvasH); });
+  document.querySelectorAll('#photo-edit-modal .pe-mode-btn').forEach(b => {
+    b.addEventListener('click', () => _peSetMode(b.dataset.mode));
+  });
+  document.querySelectorAll('#photo-edit-modal .pe-color').forEach(sw => {
+    sw.addEventListener('click', () => {
+      _peColor = sw.dataset.color;
+      document.querySelectorAll('#photo-edit-modal .pe-color').forEach(s => s.classList.remove('active'));
+      sw.classList.add('active');
+    });
+  });
+  const _peMaskEl = $('photo-edit-mask'), _peDrawEl = $('photo-edit-draw');
+  if (_peMaskEl) {
+    _peMaskEl.addEventListener('pointerdown', _peCropDown);
+    _peMaskEl.addEventListener('pointermove', _peCropMove);
+    _peMaskEl.addEventListener('pointerup',   _peCropUp);
+    _peMaskEl.addEventListener('pointerleave', _peCropUp);
+  }
+  if (_peDrawEl) {
+    _peDrawEl.addEventListener('pointerdown', _peDrawDown);
+    _peDrawEl.addEventListener('pointermove', _peDrawMove);
+    _peDrawEl.addEventListener('pointerup',   _peDrawUp);
+    _peDrawEl.addEventListener('pointerleave', _peDrawUp);
+  }
 
   // ── Member detail panel ──────────────────────────────────────────────────────
   on('member-detail-close-btn', 'click', () => closeMemberDetail());
@@ -7998,6 +8190,213 @@ function sendSketch() {
   }, 'image/png');
 }
 
+// ─── Photo editor (crop + sketch-over-photo) ────────────────────────────────
+// Opens between picking a photo and sending it — not a new message type or
+// upload path, just a canvas pass that produces a flattened JPEG the same
+// 'image' pipeline (file-transfer.js's sendEditedImage, which shares its
+// core with handleFileAttach) already knows how to send. Two tools share one
+// stacked canvas: a crop rectangle (drag the corners or the middle) and a
+// freehand pen laid directly over the photo, reusing the same color set as
+// the standalone sketch composer above for a consistent feel.
+function _interceptImagePick(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  if (file.type.startsWith('image/')) { openPhotoEditor(file); return; }
+  _loadFileTransfer().then(ft => ft.handleFileAttach({ target: { files: [file], value: '' } })).catch(() => {});
+}
+
+let _peFile = null, _peImg = null, _peScale = 1, _peCanvasW = 0, _peCanvasH = 0;
+let _peCrop = { x: 0, y: 0, w: 0, h: 0 };
+let _peDrawCtx = null, _peDrawing = false, _peColor = '#eef3f3', _peLast = null;
+let _peMode = 'crop', _peDragMode = null, _peDragHandle = null, _peDragStart = null, _peCropStart = null;
+
+async function openPhotoEditor(file) {
+  const modal = $('photo-edit-modal');
+  if (!modal) { // editor markup missing for some reason — fall back to a plain send rather than losing the photo
+    _loadFileTransfer().then(ft => ft.handleFileAttach({ target: { files: [file], value: '' } })).catch(() => {});
+    return;
+  }
+  _peFile = file;
+  modal.style.display = 'flex';
+  try {
+    _peImg = await createImageBitmap(file);
+  } catch (err) {
+    modal.style.display = 'none';
+    _loadFileTransfer().then(ft => ft.handleFileAttach({ target: { files: [file], value: '' } })).catch(() => {});
+    return;
+  }
+  _peSetMode('crop');
+  // Canvases need real layout size (the modal's display:flex) before sizing
+  // their drawing buffers — wait a frame, same reasoning as the sketch
+  // composer's own resize-on-open.
+  requestAnimationFrame(_peLayout);
+}
+
+function _peLayout() {
+  const base = $('photo-edit-base'), draw = $('photo-edit-draw'), mask = $('photo-edit-mask');
+  const wrap = $('photo-edit-canvas-wrap');
+  if (!base || !draw || !mask || !_peImg) return;
+  const cssCap = Math.min(360, (wrap?.clientWidth || window.innerWidth - 48));
+  const ratio  = Math.min(cssCap / _peImg.width, (window.innerHeight * 0.42) / _peImg.height, 1);
+  const cssW = Math.max(1, Math.round(_peImg.width  * ratio));
+  const cssH = Math.max(1, Math.round(_peImg.height * ratio));
+  const dpr  = Math.min(window.devicePixelRatio || 1, 2);
+  [base, draw, mask].forEach(c => {
+    c.style.width = cssW + 'px'; c.style.height = cssH + 'px';
+    c.width  = Math.round(cssW * dpr);
+    c.height = Math.round(cssH * dpr);
+  });
+  _peCanvasW = base.width; _peCanvasH = base.height;
+  _peScale   = _peImg.width / _peCanvasW; // natural image px per editor-canvas px
+  base.getContext('2d').drawImage(_peImg, 0, 0, _peCanvasW, _peCanvasH);
+  _peDrawCtx = draw.getContext('2d');
+  _peDrawCtx.lineCap = 'round'; _peDrawCtx.lineJoin = 'round';
+  _peCrop = { x: 0, y: 0, w: _peCanvasW, h: _peCanvasH };
+  _peRenderCropOverlay();
+}
+
+function _peSetMode(mode) {
+  _peMode = mode;
+  const mask = $('photo-edit-mask'), draw = $('photo-edit-draw');
+  if (mask) { mask.style.pointerEvents = mode === 'crop' ? 'auto' : 'none'; mask.style.display = mode === 'crop' ? '' : 'none'; }
+  if (draw) draw.style.pointerEvents = mode === 'draw' ? 'auto' : 'none';
+  document.querySelectorAll('#photo-edit-modal .pe-mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  const hint = $('photo-edit-hint');
+  if (hint) hint.textContent = mode === 'crop' ? 'Drag the corners or the middle to crop' : 'Draw directly on the photo';
+  const colors = $('photo-edit-colors');
+  if (colors) colors.style.display = mode === 'draw' ? '' : 'none';
+}
+
+function _peRenderCropOverlay() {
+  const mask = $('photo-edit-mask'); if (!mask) return;
+  const ctx = mask.getContext('2d');
+  ctx.clearRect(0, 0, _peCanvasW, _peCanvasH);
+  ctx.fillStyle = 'rgba(2,8,8,.58)';
+  ctx.fillRect(0, 0, _peCanvasW, _peCanvasH);
+  ctx.clearRect(_peCrop.x, _peCrop.y, _peCrop.w, _peCrop.h);
+  ctx.strokeStyle = '#4ecdc4'; ctx.lineWidth = 2;
+  ctx.strokeRect(_peCrop.x + 1, _peCrop.y + 1, Math.max(0, _peCrop.w - 2), Math.max(0, _peCrop.h - 2));
+  const hs = 18;
+  ctx.fillStyle = '#4ecdc4';
+  [[_peCrop.x, _peCrop.y], [_peCrop.x + _peCrop.w, _peCrop.y],
+   [_peCrop.x, _peCrop.y + _peCrop.h], [_peCrop.x + _peCrop.w, _peCrop.y + _peCrop.h]]
+    .forEach(([cx, cy]) => ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs));
+}
+
+function _peCanvasPos(e, cv) {
+  const rect = cv.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cx = (e.clientX ?? e.touches?.[0]?.clientX ?? 0) - rect.left;
+  const cy = (e.clientY ?? e.touches?.[0]?.clientY ?? 0) - rect.top;
+  return { x: Math.max(0, Math.min(cv.width, cx * dpr)), y: Math.max(0, Math.min(cv.height, cy * dpr)) };
+}
+
+function _peCropDown(e) {
+  if (_peMode !== 'crop') return;
+  e.preventDefault();
+  const mask = $('photo-edit-mask'); if (!mask) return;
+  const p = _peCanvasPos(e, mask);
+  const hs = 26; // generous hit-radius — exact corner pixels are hard to hit on a phone
+  const corners = {
+    tl: { x: _peCrop.x,             y: _peCrop.y },
+    tr: { x: _peCrop.x + _peCrop.w, y: _peCrop.y },
+    bl: { x: _peCrop.x,             y: _peCrop.y + _peCrop.h },
+    br: { x: _peCrop.x + _peCrop.w, y: _peCrop.y + _peCrop.h },
+  };
+  let hit = null;
+  for (const [k, c] of Object.entries(corners)) {
+    if (Math.abs(p.x - c.x) <= hs && Math.abs(p.y - c.y) <= hs) { hit = k; break; }
+  }
+  if (hit) { _peDragMode = 'resize'; _peDragHandle = hit; }
+  else if (p.x > _peCrop.x && p.x < _peCrop.x + _peCrop.w && p.y > _peCrop.y && p.y < _peCrop.y + _peCrop.h) { _peDragMode = 'move'; }
+  else { _peDragMode = null; return; }
+  _peDragStart = p;
+  _peCropStart = { ..._peCrop };
+  mask.setPointerCapture?.(e.pointerId);
+}
+
+function _peCropMove(e) {
+  if (!_peDragMode) return;
+  e.preventDefault();
+  const p = _peCanvasPos(e, $('photo-edit-mask'));
+  const dx = p.x - _peDragStart.x, dy = p.y - _peDragStart.y;
+  const MIN = Math.min(48, _peCanvasW, _peCanvasH);
+  if (_peDragMode === 'move') {
+    _peCrop.x = Math.max(0, Math.min(_peCanvasW - _peCropStart.w, _peCropStart.x + dx));
+    _peCrop.y = Math.max(0, Math.min(_peCanvasH - _peCropStart.h, _peCropStart.y + dy));
+  } else {
+    let { x, y, w, h } = _peCropStart;
+    if (_peDragHandle === 'br') { w = Math.max(MIN, Math.min(_peCanvasW - x, w + dx)); h = Math.max(MIN, Math.min(_peCanvasH - y, h + dy)); }
+    if (_peDragHandle === 'tr') { const nw = Math.max(MIN, Math.min(_peCanvasW - x, w + dx)); const nh = Math.max(MIN, Math.min(y + h, h - dy)); y = y + h - nh; w = nw; h = nh; }
+    if (_peDragHandle === 'bl') { const nw = Math.max(MIN, Math.min(x + w, w - dx)); const nh = Math.max(MIN, Math.min(_peCanvasH - y, h + dy)); x = x + w - nw; w = nw; h = nh; }
+    if (_peDragHandle === 'tl') { const nw = Math.max(MIN, Math.min(x + w, w - dx)); const nh = Math.max(MIN, Math.min(y + h, h - dy)); x = x + w - nw; y = y + h - nh; w = nw; h = nh; }
+    _peCrop = { x, y, w, h };
+  }
+  _peRenderCropOverlay();
+}
+
+function _peCropUp() { _peDragMode = null; _peDragHandle = null; }
+
+function _peDrawDown(e) {
+  if (_peMode !== 'draw' || !_peDrawCtx) return;
+  e.preventDefault();
+  _peDrawing = true;
+  const cv = $('photo-edit-draw');
+  _peLast = _peCanvasPos(e, cv);
+  cv?.setPointerCapture?.(e.pointerId);
+}
+function _peDrawMove(e) {
+  if (!_peDrawing || !_peDrawCtx) return;
+  e.preventDefault();
+  const p = _peCanvasPos(e, $('photo-edit-draw'));
+  _peDrawCtx.strokeStyle = _peColor;
+  _peDrawCtx.lineWidth = Math.min(window.devicePixelRatio || 1, 2) * 3.5;
+  _peDrawCtx.beginPath();
+  _peDrawCtx.moveTo(_peLast.x, _peLast.y);
+  _peDrawCtx.lineTo(p.x, p.y);
+  _peDrawCtx.stroke();
+  _peLast = p;
+}
+function _peDrawUp() { _peDrawing = false; _peLast = null; }
+
+async function sendPhotoEdit() {
+  if (!_peImg || !_peFile) { closePhotoEditor(); return; }
+  try {
+    const sx = _peCrop.x * _peScale, sy = _peCrop.y * _peScale;
+    const sw = _peCrop.w * _peScale, sh = _peCrop.h * _peScale;
+    const out = document.createElement('canvas');
+    out.width  = Math.max(1, Math.round(sw));
+    out.height = Math.max(1, Math.round(sh));
+    const octx = out.getContext('2d');
+    octx.drawImage(_peImg, sx, sy, sw, sh, 0, 0, out.width, out.height);
+    const drawCanvas = $('photo-edit-draw');
+    if (drawCanvas) octx.drawImage(drawCanvas, _peCrop.x, _peCrop.y, _peCrop.w, _peCrop.h, 0, 0, out.width, out.height);
+    const blob = await new Promise(r => out.toBlob(r, 'image/jpeg', .9));
+    const fileName = (_peFile.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg';
+    const ft = await _loadFileTransfer();
+    closePhotoEditor();
+    if (blob) ft.sendEditedImage(blob, fileName);
+  } catch (err) {
+    errToast('Couldn’t prepare that photo', err);
+  }
+}
+
+function skipPhotoEdit() {
+  // The editor is a convenience, not mandatory — send the original file
+  // untouched, same as picking a photo did before this feature existed.
+  const file = _peFile;
+  closePhotoEditor();
+  if (file) _loadFileTransfer().then(ft => ft.handleFileAttach({ target: { files: [file], value: '' } })).catch(() => {});
+}
+
+function closePhotoEditor() {
+  const modal = $('photo-edit-modal');
+  if (modal) modal.style.display = 'none';
+  _peImg?.close?.();
+  _peImg = null; _peFile = null; _peDragMode = null; _peDragHandle = null; _peDrawing = false; _peLast = null;
+}
+
 // ─── Poll composer ───────────────────────────────────────────────────────────
 // Content (question + option labels) is encrypted the exact same way a plain
 // text message is (enc()/dec() — same room key, same size budget) rather than
@@ -8096,6 +8495,126 @@ function _renderPollBody(docId, q, options, votes) {
     ${rows}
     <div class="msg-poll-total">${total} vote${total === 1 ? '' : 's'}</div>
   </div>`;
+}
+
+// ─── Location sharing (one-off pin, or live for a set duration) ────────────
+// Coordinates are just two floats — small enough to encrypt the exact same
+// way poll text already is (enc()/dec(), the room's own symmetric key) and
+// keep as a regular 'messages' doc, rather than a new storage path. A "live"
+// share just means the sender keeps calling .update() on their own doc from
+// navigator.geolocation.watchPosition — allowed already (the existing
+// messages/update rule lets a sender freely update their own message, the
+// same rule edited text already relies on), so no rules change was needed
+// for this. No map tiles are ever fetched for the preview card below on
+// purpose: pulling a static map image for the exact coordinates would leak
+// the plaintext location straight to a third-party map provider just by
+// rendering the bubble — the "Open in Maps" link only reveals it if the
+// viewer deliberately taps it.
+let _liveLocWatchId = null, _liveLocDocId = null, _liveLocEndTimer = null;
+
+function _renderLocationBody(lat, lng, data, isMine) {
+  const live   = !!data.live && !!data.liveUntil && Date.now() < data.liveUntil;
+  const mapUrl = `https://www.google.com/maps?q=${lat},${lng}`;
+  const status = live ? '<span class="msg-loc-dot"></span> Live location'
+               : (data.live ? 'Location (sharing ended)' : 'Location');
+  const stopBtn = (isMine && live)
+    ? `<button type="button" class="msg-loc-stop-btn">Stop sharing</button>` : '';
+  return `<div class="msg-location-wrap">
+    <a class="msg-location" href="${esc(mapUrl)}" target="_blank" rel="noopener noreferrer">
+      <div class="msg-loc-pin"><svg viewBox="0 0 20 20" fill="none" width="18" height="18"><path d="M10 18s6-5.5 6-10a6 6 0 10-12 0c0 4.5 6 10 6 10z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="8" r="2.2" stroke="currentColor" stroke-width="1.5"/></svg></div>
+      <div class="msg-loc-info">
+        <div class="msg-loc-status">${status}</div>
+        <div class="msg-loc-coords">${lat.toFixed(5)}, ${lng.toFixed(5)}</div>
+      </div>
+    </a>
+    ${stopBtn}
+  </div>`;
+}
+
+function openLocationComposer() {
+  const overlay = $('location-modal'); if (!overlay) return;
+  overlay.style.display = 'flex';
+}
+function closeLocationComposer() {
+  const o = $('location-modal'); if (o) o.style.display = 'none';
+}
+
+function _getPosition(opts) {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) { reject(new Error('Geolocation not supported')); return; }
+    navigator.geolocation.getCurrentPosition(resolve, reject, opts);
+  });
+}
+
+async function sendStaticLocation() {
+  if (!state.roomCode) return;
+  closeLocationComposer();
+  toast('Getting your location…', '', 'dot');
+  try {
+    const pos = await _getPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+    const { latitude: lat, longitude: lng, accuracy: acc } = pos.coords;
+    const enc_ = await enc(JSON.stringify({ lat, lng, acc }), state.roomCode);
+    await db.collection('rooms').doc(state.roomCode).collection('messages').add({
+      type: 'location', enc: enc_, live: false, liveUntil: null,
+      senderId: state.me.id, senderName: state.me.name, senderColor: state.me.color,
+      ts: Date.now(), createdAt: ts_now(),
+    });
+    playSound('send');
+    _notifyRoomOfNewMessage();
+    track('location_sent', 1, { live: 'false' });
+  } catch (err) {
+    errToast('Couldn’t get your location', err);
+  }
+}
+
+async function startLiveLocation(durationMs) {
+  if (!state.roomCode || !state.me?.id) return;
+  if (_liveLocWatchId !== null) { toast('Already sharing', 'Stop the current share first', 'warn'); return; }
+  closeLocationComposer();
+  toast('Getting your location…', '', 'dot');
+  try {
+    const pos = await _getPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+    const { latitude: lat, longitude: lng, accuracy: acc } = pos.coords;
+    const liveUntil = Date.now() + durationMs;
+    const enc_ = await enc(JSON.stringify({ lat, lng, acc }), state.roomCode);
+    const ref = await db.collection('rooms').doc(state.roomCode).collection('messages').add({
+      type: 'location', enc: enc_, live: true, liveUntil,
+      senderId: state.me.id, senderName: state.me.name, senderColor: state.me.color,
+      ts: Date.now(), createdAt: ts_now(),
+    });
+    _liveLocDocId = ref.id;
+    playSound('send');
+    _notifyRoomOfNewMessage();
+    track('location_sent', 1, { live: 'true' });
+
+    let _lastWriteAt = 0;
+    _liveLocWatchId = navigator.geolocation.watchPosition(async p => {
+      if (!_liveLocDocId || Date.now() >= liveUntil) return;
+      const now = Date.now();
+      if (now - _lastWriteAt < 8000) return; // throttle — a live share updates at most every 8s
+      _lastWriteAt = now;
+      try {
+        const { latitude, longitude, accuracy } = p.coords;
+        const e2 = await enc(JSON.stringify({ lat: latitude, lng: longitude, acc: accuracy }), state.roomCode);
+        await db.collection('rooms').doc(state.roomCode).collection('messages').doc(_liveLocDocId)
+          .update({ enc: e2 });
+      } catch { /* doc may have expired/been deleted — next tick or the end-timer below will stop the watch */ }
+    }, () => {}, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+
+    _liveLocEndTimer = setTimeout(() => stopLiveLocation(_liveLocDocId), durationMs);
+  } catch (err) {
+    errToast('Couldn’t start live location', err);
+  }
+}
+
+async function stopLiveLocation(docId) {
+  if (_liveLocWatchId !== null) { navigator.geolocation.clearWatch(_liveLocWatchId); _liveLocWatchId = null; }
+  if (_liveLocEndTimer) { clearTimeout(_liveLocEndTimer); _liveLocEndTimer = null; }
+  const targetId = docId || _liveLocDocId;
+  _liveLocDocId = null;
+  if (!targetId || !state.roomCode) return;
+  db.collection('rooms').doc(state.roomCode).collection('messages').doc(targetId)
+    .update({ live: false }).catch(() => {});
 }
 
 function stopVoiceRecording(_autoStopped) {

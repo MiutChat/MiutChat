@@ -229,59 +229,41 @@ export async function prepareImageForUpload(file, opts = {}) {
   }
 }
 
-export async function handleFileAttach(e) {
-  const file = e.target.files?.[0];
-  if (!file || !state.roomCode) return;
-  e.target.value = '';
-  if (typeof window.updateActionBtn === 'function') window.updateActionBtn();
+// Builds the "sending…" optimistic bubble shown immediately for an image
+// pick, before encryption/upload finish. Shared by handleFileAttach (direct
+// photo/camera attach) and sendEditedImage (photo editor's cropped/
+// sketched-over result) so both paths look identical to the person sending.
+function _buildOptimisticImageBubble(file) {
+  const localUrl  = URL.createObjectURL(file);
+  const fakeDocId = 'opt_' + Date.now();
+  const fakeTs    = Date.now();
+  const area = document.getElementById('messages-area');
+  if (!area) return null;
+  const wrap = document.createElement('div');
+  wrap.className    = 'msg-wrapper sent';
+  wrap.dataset.docId = fakeDocId;
+  wrap.dataset.ts    = fakeTs;
+  wrap.style.opacity = '0.75';
+  wrap.innerHTML = `<div class="msg-swipe-wrapper"><div class="msg-bubble-wrap">
+    <div class="msg-inner">
+      <div class="msg-bubble" style="padding:4px;background:transparent">
+        <img src="${localUrl}" style="max-width:220px;max-height:220px;border-radius:14px;display:block" loading="eager"/>
+        <div class="msg-upload-progress"><div class="msg-upload-bar"></div></div>
+      </div>
+      <div class="msg-meta"><span class="msg-time-sm">Sending…</span></div>
+    </div>
+  </div></div>`;
+  area.appendChild(wrap);
+  scrollBottom();
+  const bar = wrap.querySelector('.msg-upload-bar');
+  if (bar) { setTimeout(() => { bar.style.width = '60%'; }, 50); }
+  return wrap;
+}
 
-  if (file.size > CONFIG.MAX_FILE_BYTES) {
-    toast('File too large', 'Max 25 MB per file', 'err'); return;
-  }
-
-  const _screen = await window.__miutScreenFile?.(file);
-  if (_screen && _screen.action === 'block') {
-    toast('File not sent', _screen.message, 'warn'); return;
-  }
-
-  const isImg   = file.type.startsWith('image/');
-  const isVid   = file.type.startsWith('video/');
-  const msgType = isImg ? 'image' : isVid ? 'video' : 'file';
-
-  let _optimisticEl = null;
-  if (isImg) {
-    const localUrl  = URL.createObjectURL(file);
-    const fakeDocId = 'opt_' + Date.now();
-    const fakeData  = {
-      type: 'image', senderId: state.me.id, senderName: state.me.name,
-      senderColor: state.me.color, ts: Date.now(), enc: '', sig: null,
-    };
-    const area = document.getElementById('messages-area');
-    if (area) {
-      const wrap = document.createElement('div');
-      wrap.className    = 'msg-wrapper sent';
-      wrap.dataset.docId = fakeDocId;
-      wrap.dataset.ts    = fakeData.ts;
-      wrap.style.opacity = '0.75';
-      wrap.innerHTML = `<div class="msg-swipe-wrapper"><div class="msg-bubble-wrap">
-        <div class="msg-inner">
-          <div class="msg-bubble" style="padding:4px;background:transparent">
-            <img src="${localUrl}" style="max-width:220px;max-height:220px;border-radius:14px;display:block" loading="eager"/>
-            <div class="msg-upload-progress"><div class="msg-upload-bar"></div></div>
-          </div>
-          <div class="msg-meta"><span class="msg-time-sm">Sending…</span></div>
-        </div>
-      </div></div>`;
-      area.appendChild(wrap);
-      scrollBottom();
-      _optimisticEl = wrap;
-      const bar = wrap.querySelector('.msg-upload-bar');
-      if (bar) { setTimeout(() => { bar.style.width = '60%'; }, 50); }
-    }
-  } else {
-    toast('Encrypting…', file.name, 'dot');
-  }
-
+// Shared encrypt-and-send core for handleFileAttach, sendEditedImage,
+// sendVoiceNote-adjacent paths that need the full single-shot/chunked split.
+// `file` is already screened/size-checked by the caller.
+async function _sendPreparedFile(file, msgType, isImg, isVid, _optimisticEl) {
   try {
     const sendFile = isImg ? await prepareImageForUpload(file) : file;
     const encrypted = await encBytes(sendFile, state.roomCode, { compress: !isImg && !isVid });
@@ -342,6 +324,55 @@ export async function handleFileAttach(e) {
     if (_optimisticEl) { _optimisticEl.remove(); }
     errToast('Upload failed', err, { kind: 'upload' });
   }
+}
+
+export async function handleFileAttach(e) {
+  const file = e.target.files?.[0];
+  if (!file || !state.roomCode) return;
+  e.target.value = '';
+  if (typeof window.updateActionBtn === 'function') window.updateActionBtn();
+
+  if (file.size > CONFIG.MAX_FILE_BYTES) {
+    toast('File too large', 'Max 25 MB per file', 'err'); return;
+  }
+
+  const _screen = await window.__miutScreenFile?.(file);
+  if (_screen && _screen.action === 'block') {
+    toast('File not sent', _screen.message, 'warn'); return;
+  }
+
+  const isImg   = file.type.startsWith('image/');
+  const isVid   = file.type.startsWith('video/');
+  const msgType = isImg ? 'image' : isVid ? 'video' : 'file';
+
+  let _optimisticEl = null;
+  if (isImg) {
+    _optimisticEl = _buildOptimisticImageBubble(file);
+  } else {
+    toast('Encrypting…', file.name, 'dot');
+  }
+
+  await _sendPreparedFile(file, msgType, isImg, isVid, _optimisticEl);
+}
+
+// Sends a photo that went through the in-app photo editor (crop and/or
+// sketch-over-photo) — same pipeline handleFileAttach uses for a direct
+// photo/camera pick (same optimistic bubble, same encBytes/chunking), just
+// starting from an already-flattened canvas Blob instead of a raw file
+// picker event. Still an ordinary 'image' message — no new message type or
+// storage path needed for an edited photo, it's just a photo.
+export async function sendEditedImage(blob, fileName) {
+  if (!blob || !state.roomCode) return;
+  const file = new File([blob], fileName || 'photo.jpg', { type: blob.type || 'image/jpeg' });
+  if (file.size > CONFIG.MAX_FILE_BYTES) {
+    toast('File too large', 'Max 25 MB per file', 'err'); return;
+  }
+  const _screen = await window.__miutScreenFile?.(file);
+  if (_screen && _screen.action === 'block') {
+    toast('File not sent', _screen.message, 'warn'); return;
+  }
+  const _optimisticEl = _buildOptimisticImageBubble(file);
+  await _sendPreparedFile(file, 'image', true, false, _optimisticEl);
 }
 
 // ─── Voice notes ────────────────────────────────────────────────────────────
