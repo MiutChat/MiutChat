@@ -4431,35 +4431,126 @@ function closeAuditLog() {
   if (overlay) overlay.style.display = 'none';
 }
 
-// ─── Themed pill selects ──────────────────────────────────────────────────────
-// Replaces a plain <select>'s own popup (the one piece of UI the OS still
-// renders in its own, non-themed style) with the same pill-row component
-// the create-room TTL picker already used. The <select> stays in the DOM,
-// invisible, purely so every existing `on('…-select','change',…)` listener
-// keeps working untouched — clicking a pill just sets its value and fires
-// a real 'change' event.
-function _wirePillSelect(selectId) {
-  const sel = $(selectId);
-  const row = document.querySelector(`.ttl-selector[data-for="${selectId}"]`);
-  if (!sel || !row) return;
-  row.querySelectorAll('.ttl-opt').forEach(btn => {
-    btn.addEventListener('click', () => {
-      if (sel.value === btn.dataset.ttl) return;
-      sel.value = btn.dataset.ttl;
-      row.querySelectorAll('.ttl-opt').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+// ─── Themed dropdown selects ──────────────────────────────────────────────────
+// A plain <select> pops the OS's own list UI (light on most Android/iOS browsers, breaking the theme), and a row of
+// pills wraps on top of its own label on a narrow phone. This is a custom dropdown: a button showing the current
+// choice that opens a themed list. The <select> stays in the DOM, invisible, and remains the single source of truth:
+// the options are BUILT FROM IT (so the list can never drift from it) and choosing one sets its value and fires a real
+// 'change' event, so every existing `on('…-select','change',…)` listener keeps working untouched.
+function _wireDropdownSelect(selectId) {
+  const sel  = $(selectId);
+  const root = document.querySelector(`.dd[data-for="${selectId}"]`);
+  if (!sel || !root || root._ddRender) return;
+  const mk = (tag, cls, attrs) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  };
+  const listId = selectId + '-dd';
+  const btn  = mk('button', 'dd-btn', { type: 'button', 'aria-haspopup': 'listbox', 'aria-expanded': 'false', 'aria-controls': listId });
+  const val  = mk('span', 'dd-val');
+  const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  chev.setAttribute('class', 'dd-chev'); chev.setAttribute('viewBox', '0 0 20 20');
+  chev.setAttribute('width', '14'); chev.setAttribute('height', '14'); chev.setAttribute('fill', 'none'); chev.setAttribute('aria-hidden', 'true');
+  const chevPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  chevPath.setAttribute('d', 'M5 8l5 5 5-5'); chevPath.setAttribute('stroke', 'currentColor'); chevPath.setAttribute('stroke-width', '1.8');
+  chevPath.setAttribute('stroke-linecap', 'round'); chevPath.setAttribute('stroke-linejoin', 'round');
+  chev.appendChild(chevPath);
+  btn.append(val, chev);
+  const list = mk('ul', 'dd-list', { role: 'listbox', id: listId, tabindex: '-1' });
+  list.hidden = true;
+  const items = [...sel.options].map((o, i) => {
+    const li = mk('li', 'dd-opt', { role: 'option', id: `${listId}-o${i}`, 'data-value': o.value });
+    li.textContent = o.textContent;
+    return li;
   });
+  list.append(...items);
+
+  let open = false, hl = -1;
+  const selectedIdx = () => items.findIndex(li => li.dataset.value === sel.value);
+
+  function render() {
+    const i = selectedIdx();
+    // sel.value can be one that has no option (e.g. a custom expiry set elsewhere) — say so instead of showing nothing
+    val.textContent = i >= 0 ? items[i].textContent : 'Custom';
+    items.forEach((li, j) => { li.classList.toggle('active', j === i); li.setAttribute('aria-selected', j === i ? 'true' : 'false'); });
+    btn.setAttribute('aria-label', (root.dataset.label ? root.dataset.label + ': ' : '') + val.textContent);
+  }
+  function highlight(j) {
+    hl = j;
+    items.forEach((li, k) => li.classList.toggle('hl', k === j));
+    if (j >= 0) { btn.setAttribute('aria-activedescendant', items[j].id); items[j].scrollIntoView?.({ block: 'nearest' }); }
+    else btn.removeAttribute('aria-activedescendant');
+  }
+  // Open downward unless that would run off the visible part of the settings panel and there is more room above.
+  function place() {
+    root.classList.remove('dd-up');
+    list.style.maxHeight = '';
+    const box  = root.closest('.modal');
+    const r    = btn.getBoundingClientRect();
+    const cr   = box ? box.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const head = box?.querySelector('.modal-header')?.offsetHeight || 0;
+    const below = Math.min(cr.bottom, window.innerHeight) - r.bottom - 12;
+    const above = r.top - Math.max(cr.top, 0) - head - 12;
+    const up = below < Math.min(260, list.scrollHeight) && above > below;
+    root.classList.toggle('dd-up', up);
+    list.style.maxHeight = Math.max(110, Math.min(260, up ? above : below)) + 'px';
+  }
+  function outside(e) { if (!root.contains(e.target)) setOpen(false); }
+  function setOpen(v) {
+    if (v === open) return;
+    open = v;
+    list.hidden = !v;
+    btn.setAttribute('aria-expanded', String(v));
+    root.classList.toggle('open', v);
+    if (v) {
+      render(); place(); highlight(Math.max(0, selectedIdx()));
+      document.addEventListener('pointerdown', outside, true);
+      window.addEventListener('resize', closeIt);
+    } else {
+      highlight(-1);
+      document.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('resize', closeIt);
+    }
+  }
+  function closeIt() { setOpen(false); }
+  function choose(j) {
+    const li = items[j];
+    if (!li) { setOpen(false); return; }
+    if (sel.value !== li.dataset.value) {
+      sel.value = li.dataset.value;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    render(); setOpen(false); btn.focus();
+  }
+
+  btn.addEventListener('click', () => setOpen(!open));
+  list.addEventListener('click', e => { const li = e.target.closest?.('.dd-opt'); if (li) choose(items.indexOf(li)); });
+  btn.addEventListener('keydown', e => {
+    const k = e.key;
+    if (!open) { if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); setOpen(true); } return; }
+    if (k === 'Escape')         { e.preventDefault(); e.stopPropagation(); setOpen(false); }   // close the list, not the whole settings panel
+    else if (k === 'Tab')       setOpen(false);
+    else if (k === 'ArrowDown') { e.preventDefault(); highlight(Math.min(items.length - 1, hl + 1)); }
+    else if (k === 'ArrowUp')   { e.preventDefault(); highlight(Math.max(0, hl - 1)); }
+    else if (k === 'Home')      { e.preventDefault(); highlight(0); }
+    else if (k === 'End')       { e.preventDefault(); highlight(items.length - 1); }
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); choose(hl); }
+  });
+  // Space activates a <button> on keyup in some browsers; without this it would re-open the list we just closed.
+  btn.addEventListener('keyup', e => { if (e.key === ' ') e.preventDefault(); });
+  sel.addEventListener('change', render);
+
+  root.textContent = '';
+  root.append(btn, list);
+  root._ddRender = render;
+  render();
 }
-// Keeps the pill row in sync whenever code sets sel.value directly
-// (programmatically, not via a click) — setting .value alone doesn't fire
-// 'change' and wouldn't otherwise move the active pill.
-function _syncPillSelect(selectId) {
-  const sel = $(selectId);
-  const row = document.querySelector(`.ttl-selector[data-for="${selectId}"]`);
-  if (!sel || !row) return;
-  row.querySelectorAll('.ttl-opt').forEach(b => b.classList.toggle('active', b.dataset.ttl === sel.value));
+// Keeps the dropdown in sync whenever code sets sel.value directly (programmatically, not via a click) — setting
+// .value alone doesn't fire 'change' and wouldn't otherwise update what the button shows.
+function _syncDropdownSelect(selectId) {
+  document.querySelector(`.dd[data-for="${selectId}"]`)?._ddRender?.();
 }
 
 const _AUDIT_ACTION_TEXT = {
@@ -7249,7 +7340,7 @@ function openSettings() {
       const opts = [...sel.options].map(o => +o.value);
       const best = opts.reduce((a, b) => Math.abs(b - _roomTtlMs) < Math.abs(a - _roomTtlMs) ? b : a, 0);
       sel.value = String(best);
-      _syncPillSelect('ttl-select');
+      _syncDropdownSelect('ttl-select');
     }
     const ttlEl = $('ttl-display'); if (ttlEl) ttlEl.textContent = _fmtTtl(_roomTtlMs);
   }
@@ -7257,7 +7348,7 @@ function openSettings() {
   if (roomTtlRow) {
     roomTtlRow.style.display = _canManage() ? 'flex' : 'none';
     const rSel = $('room-ttl-select');
-    if (rSel) { rSel.value = String(_roomExpiryMs); _syncPillSelect('room-ttl-select'); }
+    if (rSel) { rSel.value = String(_roomExpiryMs); _syncDropdownSelect('room-ttl-select'); }
     const rTtlEl = $('room-ttl-sublabel'); if (rTtlEl) rTtlEl.textContent = _fmtRoomExpirySentence(_roomExpiryMs);
   }
   const epochEl = $('epoch-display');
@@ -7978,8 +8069,8 @@ function _wireAllHandlers() {
   on('members-manage-toggle', 'change', () => toggleMembersManage());
   on('ttl-select',      'change', e => setRoomTtl(+e.target.value));
   on('room-ttl-select', 'change', e => setRoomExpiry(+e.target.value));
-  _wirePillSelect('ttl-select');
-  _wirePillSelect('room-ttl-select');
+  _wireDropdownSelect('ttl-select');
+  _wireDropdownSelect('room-ttl-select');
 
   const rotateBtn = document.querySelector('#rotate-key-row .btn-rotate-key');
   if (rotateBtn) rotateBtn.addEventListener('click', () => { rotateKey(); closeSettings(); });

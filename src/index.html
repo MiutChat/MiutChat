@@ -683,7 +683,7 @@
         </button>
       </div>
 
-      <div id="ttl-row" class="setting-item" style="display:none">
+      <div id="ttl-row" class="setting-item setting-item-stack" style="display:none">
         <div class="setting-label-group">
           <label>MESSAGE EXPIRY</label>
           <span class="setting-sublabel">Auto-vanish after: <strong id="ttl-display">Off</strong></span>
@@ -695,16 +695,10 @@
           <option value="3600000">1 hour</option>
           <option value="86400000" selected>24 hours</option>
         </select>
-        <div class="ttl-selector" data-for="ttl-select">
-          <button class="ttl-opt" type="button" data-ttl="0">Off</button>
-          <button class="ttl-opt" type="button" data-ttl="30000">30s</button>
-          <button class="ttl-opt" type="button" data-ttl="300000">5 min</button>
-          <button class="ttl-opt" type="button" data-ttl="3600000">1 hour</button>
-          <button class="ttl-opt active" type="button" data-ttl="86400000">24 hours</button>
-        </div>
+        <div class="dd" data-for="ttl-select" data-label="Message expiry"></div>
       </div>
 
-      <div id="room-ttl-row" class="setting-item" style="display:none">
+      <div id="room-ttl-row" class="setting-item setting-item-stack" style="display:none">
         <div class="setting-label-group">
           <label>ROOM EXPIRY</label>
           <span class="setting-sublabel" id="room-ttl-sublabel">Auto-deletes 5 min after everyone leaves</span>
@@ -717,14 +711,7 @@
           <option value="86400000">24 hours</option>
           <option value="604800000">7 days</option>
         </select>
-        <div class="ttl-selector" data-for="room-ttl-select">
-          <button class="ttl-opt" type="button" data-ttl="0">Instant</button>
-          <button class="ttl-opt active" type="button" data-ttl="300000">5 min</button>
-          <button class="ttl-opt" type="button" data-ttl="1800000">30 min</button>
-          <button class="ttl-opt" type="button" data-ttl="3600000">1 hour</button>
-          <button class="ttl-opt" type="button" data-ttl="86400000">24 hours</button>
-          <button class="ttl-opt" type="button" data-ttl="604800000">7 days</button>
-        </div>
+        <div class="dd" data-for="room-ttl-select" data-label="Room expiry"></div>
       </div>
 
       <button class="btn-join small" style="margin-top:16px">
