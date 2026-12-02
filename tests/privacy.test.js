@@ -207,14 +207,30 @@ test('invite link tag is a short PBKDF2 hash and never contains the room code', 
   const a = src.indexOf('/* INVITE-TAG-BEGIN */');
   const b = src.indexOf('/* INVITE-TAG-END */');
   assert.ok(a > 0 && b > a);
-  const api = new Function(src.slice(a, b) + '\nreturn { _inviteTagOf };')();
+  const api = new Function('let _roomInviteEpoch = 0;\n' + src.slice(a, b) + '\nreturn { _inviteTagOf };')();
   const code = 'correct horse battery staple';
   const tag = await api._inviteTagOf(code);
-  const expected = nodeCrypto.pbkdf2Sync(code, 'miut-invite-tag-v1', 200000, 6, 'sha256').toString('base64url');
+  const expected = nodeCrypto.pbkdf2Sync(code, 'miut-invite-tag-v1:0', 200000, 6, 'sha256').toString('base64url');
   assert.strictEqual(tag, expected);
   assert.match(tag, /^[A-Za-z0-9_-]{8}$/);
   assert.ok(!code.split(' ').some(w => tag.includes(w)));
   assert.notStrictEqual(await api._inviteTagOf(code + '!'), tag);
+});
+
+test('rotating the invite epoch changes the tag, and concurrent callers share one derivation', async () => {
+  const src = fs.readFileSync(path.join(root, 'src', 'app', 'app.js'), 'utf8');
+  const a = src.indexOf('/* INVITE-TAG-BEGIN */');
+  const b = src.indexOf('/* INVITE-TAG-END */');
+  const api = new Function('let _roomInviteEpoch = 0;\n' + src.slice(a, b) + '\nreturn { _inviteTagOf, setEpoch: n => { _roomInviteEpoch = n; } };')();
+  const code = 'correct horse battery staple';
+  const first = api._inviteTagOf(code);
+  assert.strictEqual(api._inviteTagOf(code), first);
+  const tag0 = await first;
+  const tag1 = await api._inviteTagOf(code, 1);
+  assert.notStrictEqual(tag1, tag0);
+  assert.strictEqual(tag1, nodeCrypto.pbkdf2Sync(code, 'miut-invite-tag-v1:1', 200000, 6, 'sha256').toString('base64url'));
+  api.setEpoch(1);
+  assert.strictEqual(await api._inviteTagOf(code), tag1);
 });
 
 test('share link uses the hashed tag fragment and the app never puts the code in a url', () => {

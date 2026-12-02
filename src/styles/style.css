@@ -406,7 +406,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-inner{display:flex;flex-direction:column;min-width:0}
 .msg-wrapper.sent .msg-inner{align-items:flex-end}
 .msg-sender{font-family:var(--fui);font-size:.6rem;font-weight:700;letter-spacing:1.5px;margin-bottom:4px;padding-left:2px}
-.msg-bubble{padding:10px 14px;border-radius:20px;font-family:var(--fmono),"Apple Color Emoji","Noto Color Emoji","Segoe UI Emoji";font-size:.87rem;line-height:1.64;word-break:break-word;overflow-wrap:anywhere;letter-spacing:.1px;transition:box-shadow var(--fast) ease,border-color var(--fast) ease}
+.msg-bubble{padding:10px 14px;border-radius:20px;font-family:var(--fmono),"Apple Color Emoji","Noto Color Emoji","Segoe UI Emoji";font-size:calc(.87rem * var(--text-scale,1));line-height:1.64;word-break:break-word;overflow-wrap:anywhere;letter-spacing:.1px;transition:box-shadow var(--fast) ease,border-color var(--fast) ease}
 .msg-wrapper.deleted .msg-bubble{background:transparent!important;border:1px dashed var(--border);box-shadow:none!important;cursor:default}
 .msg-deleted-text{font-style:italic;color:var(--text3);font-size:.85em}
 .msg-wrapper.sent .msg-bubble{background:linear-gradient(135deg,rgba(78,205,196,.78) 0%,rgba(57,189,180,.78) 100%);color:var(--bg);border-bottom-right-radius:6px;box-shadow:0 2px 14px rgba(78,205,196,.22),inset 0 1px 0 rgba(255,255,255,.18);backdrop-filter:blur(10px) saturate(1.3);-webkit-backdrop-filter:blur(10px) saturate(1.3)}
@@ -609,7 +609,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .attach-tab:hover,.attach-tab:active{background:var(--teal-dim);color:var(--teal);border-color:var(--teal-b)}
 .attach-btn:hover{color:var(--teal);transform:scale(1.12) rotate(12deg)}
 .msg-input-wrap{flex:1}
-.msg-input-wrap textarea{width:100%;padding:10px 16px;background:var(--surf);border:1.5px solid var(--border);border-radius:22px;outline:none;color:var(--text);font-family:var(--fmono);font-size:.87rem;line-height:1.55;max-height:120px;overflow-y:auto;letter-spacing:.1px;transition:border-color var(--fast) ease,box-shadow var(--fast) ease,background var(--fast) ease}
+.msg-input-wrap textarea{width:100%;padding:10px 16px;background:var(--surf);border:1.5px solid var(--border);border-radius:22px;outline:none;color:var(--text);font-family:var(--fmono);font-size:calc(.87rem * var(--text-scale,1));line-height:1.55;max-height:120px;overflow-y:auto;letter-spacing:.1px;transition:border-color var(--fast) ease,box-shadow var(--fast) ease,background var(--fast) ease}
 .msg-input-wrap textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px var(--teal-glow);background:var(--surf2)}
 .msg-input-wrap textarea::placeholder{color:var(--text2);font-size:.78rem;letter-spacing:.3px}
 .msg-input-wrap textarea::-webkit-scrollbar{display:none}
@@ -876,6 +876,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
    just prefers it) opt out of that cost instead of us guessing. Falls
    back to a near-opaque flat panel — same layout, no blur compositing. */
 @media (prefers-reduced-transparency:reduce){
+  .sidebar,.msg-select-bar,
   .chat-header,.input-area,.modal,.modal-header,.toast,.mention-dropdown,
   .msg-context-menu,.msg-action-strip,.attach-tabs,.share-popup-inner,
   .chunk-retry,.media-fallback-dl,.media-fallback-retry,.ann-glass-pop{
@@ -895,6 +896,28 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
     backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
   }
 }
+/* Lite mode (user setting, or automatic on low-end devices): the same flat panels as
+   prefers-reduced-transparency, plus the same motion reduction as prefers-reduced-motion.
+   It lists the decorative glass surfaces by name and never touches #__ss_blur or
+   [data-sensitive], which are privacy protections. */
+:root[data-lite] .sidebar,:root[data-lite] .msg-select-bar,:root[data-lite] .chat-header,:root[data-lite] .input-area,:root[data-lite] .modal,:root[data-lite] .modal-header,:root[data-lite] .toast,:root[data-lite] .mention-dropdown,:root[data-lite] .msg-context-menu,:root[data-lite] .msg-action-strip,:root[data-lite] .attach-tabs,:root[data-lite] .share-popup-inner,:root[data-lite] .chunk-retry,:root[data-lite] .media-fallback-dl,:root[data-lite] .media-fallback-retry,:root[data-lite] .ann-glass-pop{
+    background:rgba(12,22,21,.97)!important;
+    backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  }
+:root[data-lite] .modal-overlay,:root[data-lite] .share-popup{
+    background:rgba(4,9,9,.97)!important;
+    backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  }
+:root[data-lite] .msg-wrapper.sent .msg-bubble{
+    background:linear-gradient(135deg,var(--teal) 0%,var(--teal2) 100%)!important;
+    backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  }
+:root[data-lite] .msg-wrapper.received .msg-bubble{
+    background:var(--surf2)!important;
+    backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  }
+:root[data-lite] *,:root[data-lite] *::before,:root[data-lite] *::after{animation-duration:.01ms!important;transition-duration:.01ms!important;animation-iteration-count:1!important}
+:root[data-lite]::view-transition-group(*),:root[data-lite]::view-transition-old(*),:root[data-lite]::view-transition-new(*){animation:none!important}
 :focus-visible{outline:2px solid var(--teal);outline-offset:2px;border-radius:4px}
 button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-radius:6px}
 @media print{[data-sensitive="1"]{filter:blur(12px);user-select:none}.msg-bubble{background:#000!important;color:#000!important}}
@@ -1092,3 +1115,22 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
 .ann-rate-star.filled{color:var(--teal)}
 .ann-rate-star:disabled{cursor:default}
 .ann-rate-avg{font-family:var(--fmono);font-size:.68rem;color:var(--text2)}
+
+/* ── Spoilers ──────────────────────────────────────────────────────
+   Hidden by colour, not by blur, so Lite mode (which removes filters) can
+   never expose the text. Children are inert so a tap always lands on the
+   spoiler itself, including taps on a link inside it. */
+.msg-spoiler{border-radius:4px;padding:0 3px;cursor:pointer}
+.msg-spoiler:not(.revealed){color:transparent!important;background:var(--surf3);text-shadow:none!important;user-select:none;-webkit-user-select:none}
+.msg-spoiler:not(.revealed) *{color:transparent!important;text-shadow:none!important;pointer-events:none;border-color:transparent!important;text-decoration-color:transparent!important;background:none!important;box-shadow:none!important}
+.msg-spoiler.revealed{background:rgba(127,127,127,.16);cursor:auto}
+
+/* ── Appearance settings ─────────────────────────────────────────── */
+.setting-item-stack{flex-direction:column;align-items:stretch}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.seg button{font-family:var(--fui);font-weight:700;letter-spacing:1px;padding:9px 0;border-radius:10px;border:1px solid var(--border);background:var(--surf2);color:var(--text2);cursor:pointer;transition:border-color var(--fast) ease,background var(--fast) ease,color var(--fast) ease}
+.seg button[data-size="sm"]{font-size:.62rem}
+.seg button[data-size="md"]{font-size:.72rem}
+.seg button[data-size="lg"]{font-size:.84rem}
+.seg button[data-size="xl"]{font-size:.98rem}
+.seg button.active,.seg button[aria-checked="true"]{border-color:var(--teal);background:var(--teal-dim);color:var(--teal)}

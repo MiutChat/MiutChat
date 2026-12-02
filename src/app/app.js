@@ -283,6 +283,9 @@ let _unsubApproval   = null;
 let _isAdmin         = false;
 let _membersCanManage = false;
 let _lastMembersSnap = null;
+let _rawMembersSnap  = null;
+let _presenceTimer   = null;
+const PRESENCE_REFRESH_MS = 60000;
 function _canManage() { return _isAdmin || _membersCanManage; }
 function _refreshManageUI() {
   if (_lastMembersSnap) renderMembers(_lastMembersSnap);
@@ -693,6 +696,114 @@ const qs = sel => document.querySelector(sel);
 
 export function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+/* SPOILER-BEGIN */
+// Spoilers: ||hidden text|| renders as a block that is revealed by tapping it.
+// Runs on already-esc()-escaped HTML like the other inline formats, so the
+// delimiters can only ever produce this one fixed tag. The opening || must be
+// followed, and the closing || preceded, by a non-space, so ordinary prose such
+// as "a || b || c" is left alone. Inline code spans are skipped.
+const _SPOILER_RE = /\|\|(?=\S)([^\n|]*?\S)\|\|/g;
+
+function _spoilerize(html) {
+  const parts = String(html).split(/(<code class="msg-inline-code">[\s\S]*?<\/code>)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i].replace(_SPOILER_RE,
+      '<span class="msg-spoiler" role="button" tabindex="0" aria-label="Spoiler, activate to reveal">$1</span>');
+  }
+  return parts.join('');
+}
+
+// Plain-text surfaces (reply bar, quoted replies) must never show spoiler text.
+function maskSpoilers(text) {
+  return String(text).replace(_SPOILER_RE, (_, inner) => '\u25AE'.repeat(Math.min(Math.max(inner.length, 3), 8)));
+}
+/* SPOILER-END */
+
+/* APPEARANCE-BEGIN */
+const TEXT_SCALES = { sm: 0.92, md: 1, lg: 1.12, xl: 1.26 };
+
+function _textSizeOf(prefs) {
+  const v = prefs && prefs.textSize;
+  return Object.prototype.hasOwnProperty.call(TEXT_SCALES, v) ? v : 'md';
+}
+
+// Lite mode drops blur and animation. An explicit choice always wins; otherwise
+// it switches on by itself for people who asked their device to save data or
+// reduce transparency, and for low-memory devices.
+function _liteOn(prefs, env) {
+  if (prefs && typeof prefs.lite === 'boolean') return prefs.lite;
+  if (!env) return false;
+  if (env.saveData === true || env.reducedTransparency === true) return true;
+  return typeof env.deviceMemory === 'number' && env.deviceMemory <= 2;
+}
+/* APPEARANCE-END */
+
+function applyAppearance() {
+  const root = document.documentElement;
+  root.style.setProperty('--text-scale', String(TEXT_SCALES[_textSizeOf(state.prefs)]));
+  const env = {
+    saveData: navigator.connection?.saveData,
+    deviceMemory: navigator.deviceMemory,
+    reducedTransparency: !!window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches,
+  };
+  root.toggleAttribute('data-lite', _liteOn(state.prefs, env));
+}
+
+function _syncAppearanceControls() {
+  const lite = $('lite-toggle');
+  if (lite) lite.checked = document.documentElement.hasAttribute('data-lite');
+  const size = _textSizeOf(state.prefs);
+  document.querySelectorAll('#text-size-group [data-size]').forEach(b => {
+    const on = b.dataset.size === size;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+}
+
+function setTextSize(size) {
+  if (!Object.prototype.hasOwnProperty.call(TEXT_SCALES, size)) return;
+  state.prefs.textSize = size;
+  applyAppearance();
+  _syncAppearanceControls();
+}
+
+function setLiteMode(on) {
+  state.prefs.lite = !!on;
+  applyAppearance();
+  _syncAppearanceControls();
+}
+
+function _revealSpoiler(el) {
+  el.classList.add('revealed');
+  el.removeAttribute('role');
+  el.removeAttribute('tabindex');
+  el.removeAttribute('aria-label');
+}
+
+function _onSpoilerClick(e) {
+  const el = e.target.closest?.('.msg-spoiler');
+  if (!el || el.classList.contains('revealed')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  _revealSpoiler(el);
+}
+
+function _onSpoilerKey(e) {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const el = e.target.closest?.('.msg-spoiler');
+  if (!el || el.classList.contains('revealed')) return;
+  e.preventDefault();
+  _revealSpoiler(el);
+}
+
+function _onSearchShortcut(e) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k') return;
+  if (!state.roomCode || !$('search-bar')) return;
+  e.preventDefault();
+  if (_searchActive) $('search-bar').querySelector('input')?.focus();
+  else toggleSearch();
 }
 
 function calcEntropy(code) {
@@ -1287,6 +1398,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const p = JSON.parse(localStorage.getItem(CONFIG.PREFS_KEY) || '{}');
     Object.assign(state.prefs, p);
   } catch {}
+  applyAppearance();
 
   // Open IDB (non-blocking)
   openIDB().catch(() => {});
@@ -1552,7 +1664,7 @@ function showScreen(id) {
   // supports it and the user hasn't asked for reduced motion. Everything
   // else (older/non-Chromium browsers, reduced motion) keeps the app's
   // original morph-exit CSS animation exactly as before.
-  if (vt && vt.shouldUseViewTransition(document, reducedMotion)) {
+  if (vt && !document.documentElement.hasAttribute('data-lite') && vt.shouldUseViewTransition(document, reducedMotion)) {
     document.startViewTransition(() => vt.applyScreenSwitch(document, id, next, active, false));
   } else if (vt) {
     vt.applyScreenSwitch(document, id, next, active, true);
@@ -3244,108 +3356,154 @@ function _updateLoadEarlierBtn() {
   btn.textContent = '↑ Load earlier messages';
 }
 
+/* PRESENCE-BEGIN */
 // A member's raw `online` flag can get stuck `true` after a real tab/browser
-// close — beforeunload's write is a plain async Firestore call with no
-// delivery guarantee on page teardown, so it very often never lands. Every
-// UI surface that shows presence must treat `online` as a claim that needs
-// corroborating with a recent heartbeat (`lastSeen`), not as ground truth on
-// its own — otherwise a member who closed their browser can show "online"
-// indefinitely to everyone else in the room.
-function _isTrulyOnline(uid, m) {
+// close: beforeunload's write is a plain async Firestore call with no delivery
+// guarantee on page teardown. Presence is therefore a claim that needs a recent
+// heartbeat (`lastSeen`) to back it up, and every surface that shows or counts
+// who is online goes through the helpers in this block.
+function _hbMillis(v) {
+  if (!v) return 0;
+  if (typeof v.toMillis === 'function') return v.toMillis();
+  return typeof v === 'number' ? v : 0;
+}
+
+function _isLiveMember(m, uid, myId, now) {
   if (!m || m.online !== true) return false;
-  if (uid === state.me?.id) return true; // our own tab always knows its real state
-  const hb = m.lastSeen?.toMillis ? m.lastSeen.toMillis() : (m.lastSeen || 0);
-  return hb > Date.now() - CONFIG.PRESENCE_STALE_MS;
+  if (uid === myId) return true;
+  return _hbMillis(m.lastSeen) > now - CONFIG.PRESENCE_STALE_MS;
+}
+
+function _liveDocs(snap, myId, now) {
+  return snap.docs.filter(d => _isLiveMember(d.data(), d.id, myId, now));
+}
+
+function _liveSnap(snap, live) {
+  return {
+    docs: live,
+    size: live.length,
+    empty: live.length === 0,
+    metadata: snap.metadata,
+    forEach: fn => live.forEach(fn),
+    docChanges: () => snap.docChanges(),
+  };
+}
+/* PRESENCE-END */
+
+function _isTrulyOnline(uid, m) {
+  return _isLiveMember(m, uid, state.me?.id, Date.now());
+}
+
+async function _liveOthersCount(code, myId) {
+  try {
+    const snap = await Promise.race([
+      db.collection('rooms').doc(code).collection('members').where('online', '==', true).get(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('presence read timeout')), 2500)),
+    ]);
+    return _liveDocs(snap, myId, Date.now()).filter(d => d.id !== myId).length;
+  } catch {
+    return null;
+  }
+}
+
+function _stopPresenceTimer() {
+  if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
+}
+
+function _startPresenceTimer(code) {
+  _stopPresenceTimer();
+  _presenceTimer = setInterval(() => {
+    if (document.hidden || state.roomCode !== code || !_rawMembersSnap) return;
+    _applyPresence(code, _rawMembersSnap, true).catch(() => {});
+  }, PRESENCE_REFRESH_MS);
+}
+
+async function _applyPresence(code, snap, fromTimer) {
+  if (state.roomCode !== code) return;
+  _rawMembersSnap = snap;
+  const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
+  const _realOnlineCount = _liveNow.length;
+  const liveSnap = _liveSnap(snap, _liveNow);
+  const changed = _onlineCount !== _realOnlineCount;
+  _onlineCount = _realOnlineCount;
+
+  if (!fromTimer) {
+    if (_canManage()) {
+      snap.docChanges().forEach(ch => {
+        if (ch.type === 'added') {
+          const d = ch.doc.data();
+          if (!d.approved && ch.doc.id !== state.me?.id) {
+            playSound('receive');
+            toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
+          }
+        }
+      });
+    }
+
+    snap.docChanges().forEach(ch => {
+      if (ch.type !== 'removed') return;
+      const d = ch.doc.data();
+      _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
+        approved: d.approved, isMine: ch.doc.id === state.me?.id,
+        _presenceSettled, _isAdmin, blocked: d.blocked,
+      });
+      if (!_presenceSettled) {
+        _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing)');
+      } else if (!_isAdmin) {
+        _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
+      } else if (ch.doc.id === state.me?.id) {
+        _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
+      } else if (!d.approved) {
+        _log('debug', '[MIUT epoch] skip rotate: departing member was not approved');
+      } else {
+        _log('debug', '[MIUT epoch] rotating now, all conditions met');
+        _autoRotateEpoch('member left').catch(() => {});
+      }
+    });
+  } else if (!changed) {
+    return;
+  }
+
+  updateOnlineUI();
+  _lastMembersSnap = liveSnap;
+  renderMembers(liveSnap);
+
+  if (fromTimer) return;
+
+  // Wipe empty room when last member leaves.
+  // _presenceSettled guards against the very first snapshot firing before the
+  // current user's online:true has propagated: without it, session restore sees
+  // count=0 and wipes a perfectly healthy room. Only members with a fresh
+  // heartbeat count, so a stuck online flag never keeps a dead room alive.
+  if (_presenceSettled && _realOnlineCount === 0 && state.me) {
+    await _handleRoomBecameEmpty(code);
+  } else if (_realOnlineCount > 0 && _roomWasEmpty) {
+    // Someone (re)joined before the empty-room countdown fired: rescue the room
+    // by clearing the pending schedule, otherwise it could be deleted out from
+    // under whoever just came back. Explicit null rather than FieldValue.delete()
+    // keeps the field present for schema consistency; Firestore's `<=` range
+    // queries (like the cleanup cron's) never match null.
+    _roomWasEmpty = false;
+    db.collection('rooms').doc(code).update({
+      emptyAt: null,
+      autoDeleteAt: null,
+    }).catch(() => {});
+  }
+  _presenceSettled = true;
 }
 
 function startPresenceListener() {
   const code = state.roomCode;
-  // Matches the equivalent teardown at line ~3280 (stopChatListeners): a
-  // stale unsubscribe can throw after a connection drop invalidates it, and
-  // without this try/catch that throw aborted startPresenceListener() before
-  // the new listener was ever attached — leaving presence silently dead for
-  // the rest of that session (an undercount, not a double-listen risk).
+  // Matches the equivalent teardown in stopListeners: a stale unsubscribe can
+  // throw after a connection drop invalidates it, and without this try/catch
+  // that throw aborted startPresenceListener() before the new listener was
+  // attached, leaving presence silently dead for the rest of the session.
   if (_unsubMembers) { try { _unsubMembers(); } catch {} }
 
   _unsubMembers = db.collection('rooms').doc(code)
     .collection('members').where('online', '==', true)
-    .onSnapshot(async snap => {
-      _onlineCount = snap.size;
-
-      // Notify admin of new pending users
-      if (_canManage()) {
-        snap.docChanges().forEach(ch => {
-          if (ch.type === 'added') {
-            const d = ch.doc.data();
-            if (!d.approved && ch.doc.id !== state.me?.id) {
-              playSound('receive');
-              toast(`${d.name || 'Someone'} wants to join`, 'Open the sidebar to approve them', 'user');
-            }
-          }
-        });
-      }
-
-      // Auto-rotate key when an approved member goes offline (forward secrecy).
-      // Deliberately NOT nested inside the `if (_isAdmin)` block above — that
-      // outer gate meant that when _isAdmin was false for any reason, this
-      // whole check (and its diagnostics) never even ran, making a real
-      // failure here indistinguishable from "admin status wasn't detected
-      // yet." Instrumented with console.debug at every branch — if this
-      // stops firing again, check devtools console for exactly which
-      // condition failed rather than guessing blind.
-      snap.docChanges().forEach(ch => {
-        if (ch.type !== 'removed') return;
-        const d = ch.doc.data();
-        _log('debug', '[MIUT epoch] member went offline:', ch.doc.id, {
-          approved: d.approved, isMine: ch.doc.id === state.me?.id,
-          _presenceSettled, _isAdmin, blocked: d.blocked,
-        });
-        if (!_presenceSettled) {
-          _log('debug', '[MIUT epoch] skip rotate: _presenceSettled is false (first snapshot after (re)subscribing — see startPresenceListener)');
-        } else if (!_isAdmin) {
-          _log('debug', '[MIUT epoch] skip rotate: this client is not currently admin');
-        } else if (ch.doc.id === state.me?.id) {
-          _log('debug', '[MIUT epoch] skip rotate: this is my own doc going offline, not someone else leaving');
-        } else if (!d.approved) {
-          _log('debug', '[MIUT epoch] skip rotate: departing member was not approved (or was just blocked, which force-rotates separately)');
-        } else {
-          _log('debug', '[MIUT epoch] rotating now — all conditions met');
-          _autoRotateEpoch('member left').catch(() => {});
-        }
-      });
-
-      updateOnlineUI();   // updateOnlineUI also called inside renderMembers with correct approved count
-      _lastMembersSnap = snap;
-      renderMembers(snap);
-
-      // Wipe empty room when last member leaves.
-      // _presenceSettled guards against the very first snapshot firing before
-      // the current user's online:true has propagated — without it, session
-      // restore sees count=0 and wipes a perfectly healthy room.
-      // Only wipe if NO approved members exist at all (not just online ones)
-      // so offline-but-approved members don't lose their room.
-      // Count truly-online members: online:true AND heartbeat not stale
-      let _realOnlineCount = 0;
-      snap.docs.forEach(d => { if (_isTrulyOnline(d.id, d.data())) _realOnlineCount++; });
-
-      if (_presenceSettled && _realOnlineCount === 0 && state.me) {
-        await _handleRoomBecameEmpty(code);
-      } else if (_realOnlineCount > 0 && _roomWasEmpty) {
-        // Someone (re)joined before the empty-room countdown fired — rescue
-        // the room by clearing the pending schedule, otherwise it could get
-        // deleted out from under whoever just came back.
-        _roomWasEmpty = false;
-        // Explicit null rather than FieldValue.delete() — keeps the field
-        // present for schema consistency across rooms. Firestore's `<=`
-        // range queries (like the cleanup cron's) never match null, so
-        // this is exactly as safe as deleting the field outright.
-        db.collection('rooms').doc(code).update({
-          emptyAt: null,
-          autoDeleteAt: null,
-        }).catch(() => {});
-      }
-      _presenceSettled = true;
-    }, _healListener('presence', () => startPresenceListener(), { quiet: true }));
+    .onSnapshot(snap => _applyPresence(code, snap, false), _healListener('presence', () => startPresenceListener(), { quiet: true }));
+  _startPresenceTimer(code);
 }
 
 /**
@@ -3619,6 +3777,8 @@ function stopListeners() {
   stopChatListeners();
   if (_unsubMembers) { try { _unsubMembers(); } catch {} _unsubMembers = null; }
   if (_unsubRoom)    { try { _unsubRoom();    } catch {} _unsubRoom    = null; }
+  _stopPresenceTimer();
+  _rawMembersSnap = null;
 }
 
 function showTypingUI(typers) {
@@ -4979,7 +5139,8 @@ function setReply(senderName, text, docId, mediaType, fileName) {
     const fname = fileName ? ': ' + (fileName.length > 22 ? fileName.slice(0, 22) + '…' : fileName) : '';
     rtext.innerHTML = `<span class="rq-media-inline"><svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M4 4a2 2 0 012-2h5l5 5v9a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" stroke="currentColor" stroke-width="1.4"/><path d="M11 2v5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg> ${esc(label)}${esc(fname)}</span>`;
   } else {
-    rtext.textContent = text.length > 80 ? text.slice(0, 80) + '…' : text;
+    const shown = maskSpoilers(text);
+    rtext.textContent = shown.length > 80 ? shown.slice(0, 80) + '…' : shown;
   }
 
   bar.style.display = 'flex';
@@ -5181,7 +5342,8 @@ export async function renderMsg(data, docId, insertBeforeEl) {
       rqContent = `<div class="rq-media"><svg viewBox="0 0 20 20" fill="none" width="12" height="12"><path d="M4 4a2 2 0 012-2h5l5 5v9a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" stroke="currentColor" stroke-width="1.4"/><path d="M11 2v5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg> ${label}${fname}</div>`;
     } else {
       const qText = data.replyTo.enc ? (await _screenIncomingText(await dec(data.replyTo.enc, state.roomCode, data.senderId))).text : '';
-      rqContent = `<div class="rq-text">${esc(qText.length > 60 ? qText.slice(0, 60) + '…' : qText)}</div>`;
+      const qShown = maskSpoilers(qText);
+      rqContent = `<div class="rq-text">${esc(qShown.length > 60 ? qShown.slice(0, 60) + '…' : qShown)}</div>`;
     }
     }
     replyQuote = `
@@ -5734,6 +5896,7 @@ export function renderTextContent(text, allowHeadings) {
   html = html.replace(/~~([^\n]+?)~~/g, '<del>$1</del>');
   html = html.replace(/__([^\n_]+?)__/g, '<u>$1</u>');
   html = html.replace(/(?<![*\w])\*([^\s*][^\n*]*?)\*(?!\w)/g, '<em>$1</em>');
+  html = _spoilerize(html);
 
   // Linkify URLs before the @mention pass below, stashing them behind
   // placeholder tokens first. Without this, a URL containing "@" (e.g. a
@@ -6786,7 +6949,10 @@ async function handleLogout() {
   // Note: this only warns about expiry if leaving would empty the room —
   // if others are still online, the room stays alive regardless of the
   // expiry setting (expiry only counts once everyone has left).
-  const _leavingEmptiesRoom = _onlineCount <= 1;
+  const _leavingRoomCode = state.roomCode;
+  const _leavingMe       = state.me;
+  const _othersLive = _leavingRoomCode && _leavingMe ? await _liveOthersCount(_leavingRoomCode, _leavingMe.id) : null;
+  const _leavingEmptiesRoom = _othersLive === null ? _onlineCount <= 1 : _othersLive === 0;
   let _rejoinNote;
   if (!_leavingEmptiesRoom) {
     _rejoinNote = 'You can rejoin using the room code — others are still in the room, so it stays open.';
@@ -6802,8 +6968,6 @@ async function handleLogout() {
 
   // Snapshot everything the background cleanup below will need — state.*
   // gets cleared in the next few lines so the UI can close instantly.
-  const _leavingRoomCode = state.roomCode;
-  const _leavingMe       = state.me;
   const _wasAdmin        = state.me?.role === 'admin';
 
   clearMyTyping();
@@ -6892,6 +7056,7 @@ function openSettings() {
   const ap = $('approval-toggle'), approvalRow = $('approval-setting-row');
   if (st) st.checked = state.prefs.sound;
   if (et) et.checked = !!state.prefs.enterToSend;
+  _syncAppearanceControls();
 
   // Checked state is the AND of two different things: the browser's own
   // Notification.permission (can only ever go from 'default' -> 'granted'
@@ -7608,6 +7773,14 @@ function _wireAllHandlers() {
 
   on('sound-toggle',         'change', () => toggleSoundAlerts());
   on('enter-to-send-toggle', 'change', () => toggleEnterToSend());
+  on('lite-toggle',          'change', () => setLiteMode($('lite-toggle').checked));
+  $('text-size-group')?.addEventListener('click', e => {
+    const b = e.target.closest('[data-size]');
+    if (b) setTextSize(b.dataset.size);
+  });
+  document.addEventListener('click', _onSpoilerClick, true);
+  document.addEventListener('keydown', _onSpoilerKey, true);
+  document.addEventListener('keydown', _onSearchShortcut);
   on('push-toggle',          'change', () => togglePushNotifications());
   on('approval-toggle', 'change', () => toggleApprovalGate());
   on('members-manage-toggle', 'change', () => toggleMembersManage());
