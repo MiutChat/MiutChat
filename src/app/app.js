@@ -785,17 +785,143 @@ function _syncAppearanceControls() {
   });
 }
 
+// Most settings-modal toggles only mutate state.prefs in memory and rely on
+// saveSettings() (bound to the modal's one "Save" button down at the
+// bottom) to actually persist. That's fine for a block of settings you
+// review together, but a quick flip of text size or lite mode (applied
+// instantly, right there, with no visible "unsaved" indicator) reads as a
+// standalone action, and closing the modal any other way (the × button,
+// tapping the backdrop) silently discarded it. These now persist the
+// moment they're changed, the same way push-notification's toggle already
+// did; the Save button still works for everything else in the modal, it's
+// just no longer the only way these two actually stick.
+function _persistPrefs() {
+  try { localStorage.setItem(CONFIG.PREFS_KEY, JSON.stringify(state.prefs)); } catch {}
+}
+
+// ── App Lock (fingerprint / Face ID) ───────────────────────────────────────
+// Purely client-side: a WebAuthn "platform authenticator" credential is
+// created and verified entirely by the browser/OS. We never send a
+// challenge to our own server and never verify an attestation — the only
+// thing MIUT itself stores is the credential id, so it can ask the same
+// authenticator "was that really them?" again on every launch. This is a
+// local app-lock (like a banking app's "unlock with fingerprint" screen),
+// not a login system — it doesn't change who's signed in to the room.
+const APPLOCK_CRED_KEY = 'miut_applock_cred_v1';
+
+async function _appLockSupported() {
+  try {
+    if (!window.PublicKeyCredential?.isUserVerifyingPlatformAuthenticatorAvailable) return false;
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch { return false; }
+}
+
+async function enableAppLock() {
+  if (!(await _appLockSupported())) {
+    toast('Not available', 'Your device or browser doesn’t support fingerprint/Face ID unlock', 'err');
+    return false;
+  }
+  try {
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'MIUT' },
+        user: {
+          id: crypto.getRandomValues(new Uint8Array(16)),
+          name: 'miut-app-lock',
+          displayName: 'MIUT app lock',
+        },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' },
+        timeout: 60000,
+      },
+    });
+    if (!cred) return false;
+    localStorage.setItem(APPLOCK_CRED_KEY, _b64uEnc(cred.rawId));
+    state.prefs.appLock = true;
+    _persistPrefs();
+    toast('App Lock on', 'MIUT will ask for your fingerprint or Face ID on launch', 'ok');
+    return true;
+  } catch (err) {
+    _log('warn', '[MIUT] App Lock setup failed:', err);
+    toast('Couldn’t set up App Lock', err?.name === 'NotAllowedError' ? 'Cancelled or not confirmed' : 'Try again', 'err');
+    return false;
+  }
+}
+
+function disableAppLock() {
+  state.prefs.appLock = false;
+  _persistPrefs();
+  try { localStorage.removeItem(APPLOCK_CRED_KEY); } catch {}
+}
+
+async function _verifyAppLock() {
+  const credB64 = localStorage.getItem(APPLOCK_CRED_KEY);
+  if (!credB64) return true; // lock is on in prefs but no credential registered — don't strand the person out
+  try {
+    await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        allowCredentials: [{ id: _b64uDec(credB64), type: 'public-key' }],
+        userVerification: 'required',
+        timeout: 60000,
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Shown as early as possible on boot (right after prefs load, well before
+// rooms/messages render) so nothing behind it is visible to someone who
+// just picks up the phone. The rest of boot keeps running underneath it —
+// this only blocks what's seen and touched, not the connection warm-up —
+// so there's zero change to existing load timing/behavior once unlocked.
+function _showAppLockScreen() {
+  if ($('applock-screen')) return;
+  const el = document.createElement('div');
+  el.id = 'applock-screen';
+  el.innerHTML = `
+    <div class="applock-card">
+      <div class="applock-icon">
+        <svg viewBox="0 0 24 24" fill="none" width="40" height="40" aria-hidden="true">
+          <rect x="5" y="11" width="14" height="9" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M8 11V8a4 4 0 118 0v3" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+      </div>
+      <div class="applock-title">MIUT is locked</div>
+      <div class="applock-sub">Unlock with your fingerprint or face to continue</div>
+      <button type="button" class="send-btn applock-btn" id="applock-unlock-btn" style="position:static">Unlock</button>
+    </div>`;
+  document.body.appendChild(el);
+  const tryUnlock = async () => {
+    const btn = $('applock-unlock-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+    const ok = await _verifyAppLock();
+    if (ok) { $('applock-screen')?.remove(); return; }
+    if (btn) { btn.disabled = false; btn.textContent = 'Try again'; }
+  };
+  $('applock-unlock-btn')?.addEventListener('click', tryUnlock);
+  // Many platforms require the tap above to grant the user-gesture WebAuthn
+  // needs, but trying once right away costs nothing where it IS allowed
+  // (e.g. desktop Chrome with Touch ID) and can unlock instantly.
+  tryUnlock();
+}
+
 function setTextSize(size) {
   if (!Object.prototype.hasOwnProperty.call(TEXT_SCALES, size)) return;
   state.prefs.textSize = size;
   applyAppearance();
   _syncAppearanceControls();
+  _persistPrefs();
 }
 
 function setLiteMode(on) {
   state.prefs.lite = !!on;
   applyAppearance();
   _syncAppearanceControls();
+  _persistPrefs();
 }
 
 function _revealSpoiler(el) {
@@ -1422,6 +1548,13 @@ window.addEventListener('DOMContentLoaded', () => {
     Object.assign(state.prefs, p);
   } catch {}
   applyAppearance();
+
+  // App Lock gate — shown as early as possible so nothing is visible
+  // underneath until the person unlocks. Everything else below continues
+  // to boot normally behind it; only the view/touch is blocked.
+  if (state.prefs.appLock && localStorage.getItem(APPLOCK_CRED_KEY)) {
+    _showAppLockScreen();
+  }
 
   // Open IDB (non-blocking)
   openIDB().catch(() => {});
@@ -5582,7 +5715,7 @@ export async function renderMsg(data, docId, insertBeforeEl) {
   } else if (data.type === 'location') {
     try {
       const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
-      bubble = _renderLocationBody(parsed.lat, parsed.lng, data, isMine);
+      bubble = _renderLocationBody(parsed.lat, parsed.lng, data, isMine, docId);
     } catch { bubble = `<div class="msg-media-err">Location unavailable</div>`; }
   }
 
@@ -6049,11 +6182,16 @@ async function patchMsg(id, data) {
       try {
         const parsed = JSON.parse(await dec(data.enc, state.roomCode, data.senderId));
         const isMine = data.senderId === state.me?.id;
-        bubble.innerHTML = _renderLocationBody(parsed.lat, parsed.lng, data, isMine);
+        bubble.innerHTML = _renderLocationBody(parsed.lat, parsed.lng, data, isMine, id);
         bubble.querySelector('.msg-loc-stop-btn')?.addEventListener('click', e => {
           e.preventDefault(); e.stopPropagation();
           stopLiveLocation(id);
         });
+        // The server has now confirmed sharing actually stopped (or was
+        // never live for this update), so the local "I already stopped it"
+        // override has done its job — drop it so a stale entry can't mask
+        // a legitimate re-share of the same message id later.
+        if (data.live === false) _liveLocStopped.delete(id);
       } catch {}
     }
   }
@@ -6302,7 +6440,7 @@ function showInlineActions(wrap, docId, plainText, msgTs, isMine) {
   const strip = document.createElement('div');
   strip.className = 'msg-action-strip';
 
-  // ── Emoji row — WhatsApp/Telegram style ─────────────────────────
+  // ── Emoji row — familiar chat-app style ─────────────────────────
   const emojiRow = document.createElement('div');
   emojiRow.className = 'strip-emojis';
 
@@ -7297,6 +7435,20 @@ function openSettings() {
   if (et) et.checked = !!state.prefs.enterToSend;
   _syncAppearanceControls();
 
+  const alt = $('applock-toggle'), altSub = $('applock-setting-sublabel');
+  if (alt) {
+    alt.checked = !!state.prefs.appLock && !!localStorage.getItem(APPLOCK_CRED_KEY);
+    _appLockSupported().then(supported => {
+      if (!supported) {
+        alt.disabled = true;
+        if (altSub) altSub.textContent = 'Not supported on this device or browser';
+      } else {
+        alt.disabled = false;
+        if (altSub) altSub.textContent = 'Require fingerprint or Face ID to open MIUT';
+      }
+    });
+  }
+
   // Checked state is the AND of two different things: the browser's own
   // Notification.permission (can only ever go from 'default' -> 'granted'
   // or 'denied' via JS, never back — only the person can undo "denied" in
@@ -7376,7 +7528,7 @@ function saveSettings() {
   toast('Settings saved', '', 'ok'); closeSettings();
 }
 
-function toggleSoundAlerts()   { state.prefs.sound         = $('sound-toggle').checked; }
+function toggleSoundAlerts()   { state.prefs.sound         = $('sound-toggle').checked; _persistPrefs(); }
 // Push isn't a plain stored pref like the others — flipping it has to
 // actually call the browser's permission/subscription APIs (in
 // sw-bridge.js), and the box can get flipped back by openSettings() on
@@ -7421,7 +7573,24 @@ async function togglePushNotifications() {
     await window.disablePush?.();
   }
 }
-function toggleEnterToSend()   { state.prefs.enterToSend   = $('enter-to-send-toggle').checked; }
+function toggleEnterToSend()   { state.prefs.enterToSend   = $('enter-to-send-toggle').checked; _persistPrefs(); }
+
+// App Lock asks the OS for a fingerprint/Face ID (or device PIN, as a
+// fallback) prompt before MIUT shows anything. Turning it on registers a
+// WebAuthn "platform authenticator" credential right here in the browser —
+// nothing is sent to our own server, so there's no backend attestation
+// step, just a credential id kept in localStorage that we challenge against
+// on every launch.
+async function toggleAppLock() {
+  const at = $('applock-toggle');
+  if (!at) return;
+  if (at.checked) {
+    const ok = await enableAppLock();
+    at.checked = ok;
+  } else {
+    disableAppLock();
+  }
+}
 
 function toggleMembersManage() {
   if (!_isAdmin || !state.roomCode) return;
@@ -8065,6 +8234,7 @@ function _wireAllHandlers() {
   document.addEventListener('keydown', _onSpoilerKey, true);
   document.addEventListener('keydown', _onSearchShortcut);
   on('push-toggle',          'change', () => togglePushNotifications());
+  on('applock-toggle',       'change', () => toggleAppLock());
   on('approval-toggle', 'change', () => toggleApprovalGate());
   on('members-manage-toggle', 'change', () => toggleMembersManage());
   on('ttl-select',      'change', e => setRoomTtl(+e.target.value));
@@ -8350,11 +8520,19 @@ function _peLayout() {
 function _peSetMode(mode) {
   _peMode = mode;
   const mask = $('photo-edit-mask'), draw = $('photo-edit-draw');
-  if (mask) { mask.style.pointerEvents = mode === 'crop' ? 'auto' : 'none'; mask.style.display = mode === 'crop' ? '' : 'none'; }
+  // The dimmed/outlined crop overlay used to be hidden entirely (display:
+  // 'none') outside crop mode. That meant drawing happened with the crop
+  // boundary invisible — people sketched outside the area that would
+  // actually get kept, and at send time the drawing got silently clipped
+  // to the crop rect along with the image, looking like the crop was
+  // "ignored" or the drawing "lost". Keeping it visible (only toggling
+  // which layer receives pointer events) makes it obvious, in both modes,
+  // exactly what will be kept.
+  if (mask) mask.style.pointerEvents = mode === 'crop' ? 'auto' : 'none';
   if (draw) draw.style.pointerEvents = mode === 'draw' ? 'auto' : 'none';
   document.querySelectorAll('#photo-edit-modal .pe-mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
   const hint = $('photo-edit-hint');
-  if (hint) hint.textContent = mode === 'crop' ? 'Drag the corners or the middle to crop' : 'Draw directly on the photo';
+  if (hint) hint.textContent = mode === 'crop' ? 'Drag the corners or the middle to crop' : 'Draw directly on the photo — the dimmed area outside your crop will be cut off';
   const colors = $('photo-edit-colors');
   if (colors) colors.style.display = mode === 'draw' ? '' : 'none';
 }
@@ -8603,11 +8781,19 @@ function _renderPollBody(docId, q, options, votes) {
 // viewer deliberately taps it.
 let _liveLocWatchId = null, _liveLocDocId = null, _liveLocEndTimer = null;
 
-function _renderLocationBody(lat, lng, data, isMine) {
-  const live   = !!data.live && !!data.liveUntil && Date.now() < data.liveUntil;
+// Messages the sharer has locally already tapped "Stop sharing" on, kept
+// so the button disappears and stays gone immediately even if the
+// Firestore write that makes it official is still in flight, retrying, or
+// arrives back here (via patchMsg) slower than the next render. Cleared
+// once the server document itself confirms live:false (see patchMsg).
+const _liveLocStopped = new Set();
+
+function _renderLocationBody(lat, lng, data, isMine, docId) {
+  const stoppedLocally = !!docId && _liveLocStopped.has(docId);
+  const live   = !stoppedLocally && !!data.live && !!data.liveUntil && Date.now() < data.liveUntil;
   const mapUrl = `https://www.google.com/maps?q=${lat},${lng}`;
   const status = live ? '<span class="msg-loc-dot"></span> Live location'
-               : (data.live ? 'Location (sharing ended)' : 'Location');
+               : ((data.live || stoppedLocally) ? 'Location (sharing ended)' : 'Location');
   const stopBtn = (isMine && live)
     ? `<button type="button" class="msg-loc-stop-btn">Stop sharing</button>` : '';
   return `<div class="msg-location-wrap">
@@ -8704,8 +8890,42 @@ async function stopLiveLocation(docId) {
   const targetId = docId || _liveLocDocId;
   _liveLocDocId = null;
   if (!targetId || !state.roomCode) return;
-  db.collection('rooms').doc(state.roomCode).collection('messages').doc(targetId)
-    .update({ live: false }).catch(() => {});
+
+  // This used to be a fire-and-forget .update().catch(()=>{}) with no
+  // retry and no local feedback: a slow or failed write left the server
+  // doc (and so the button, for everyone watching it) stuck showing
+  // "live" indefinitely, and tapping it again looked like nothing had
+  // happened. Now: (1) hide the button for the sharer immediately and
+  // optimistically, regardless of what the server document still says;
+  // (2) actually retry the write a few times before giving up; (3) only
+  // then, if every attempt failed, tell the person so they're not left
+  // thinking it worked when it didn't.
+  _liveLocStopped.add(targetId);
+  const wrapEl = document.querySelector(`.msg-wrapper[data-doc-id="${CSS.escape(targetId)}"]`);
+  const btn = wrapEl?.querySelector('.msg-loc-stop-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Stopping…'; }
+
+  const ref = db.collection('rooms').doc(state.roomCode).collection('messages').doc(targetId);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await ref.update({ live: false });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+  if (lastErr) {
+    _log('warn', '[MIUT] stopLiveLocation failed after retries:', lastErr);
+    // The optimistic local hide stays in place either way — re-showing a
+    // "still live" button the person already told us to stop would be
+    // more confusing than the (rare) server doc staying stale a bit
+    // longer — but they do need to know the room-wide state may not have
+    // updated for others yet.
+    errToast('Couldn’t confirm stop sharing', lastErr);
+  }
 }
 
 function stopVoiceRecording(_autoStopped) {

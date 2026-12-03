@@ -669,7 +669,17 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .pe-mode-btn{flex:1;padding:8px;border-radius:var(--r);background:var(--bg3);border:1px solid var(--border);color:var(--text2);font-family:var(--fui);font-size:.62rem;font-weight:700;letter-spacing:1.2px;cursor:pointer;transition:background var(--fast) ease,color var(--fast) ease,border-color var(--fast) ease}
 .pe-mode-btn.active{background:var(--teal-dim);color:var(--teal);border-color:var(--teal-b)}
 .pe-hint{font-size:.66rem;color:var(--text2);margin:0;text-align:center}
-.photo-edit-canvas-wrap{position:relative;max-width:100%;line-height:0;border-radius:14px;overflow:hidden;background:#000}
+/* width:100% (not just max-width) matters here: this wrap sits in a
+   column flex parent with no explicit width, so with only max-width it
+   shrink-wraps to its content's natural size — and its content is a
+   <canvas> whose own size is set by JS reading THIS element's clientWidth.
+   That circular "my size depends on my content, my content's size depends
+   on me" resolved to the browser's default canvas size (300×150) on first
+   paint, which is why the crop box showed tiny/wrong until something else
+   forced a relayout. width:100% breaks the cycle: the wrap always fills
+   its parent first, so the canvas sizes correctly from the very first
+   render. */
+.photo-edit-canvas-wrap{position:relative;width:100%;max-width:100%;line-height:0;border-radius:14px;overflow:hidden;background:#000}
 .pe-canvas{display:block;touch-action:none}
 .pe-canvas-draw,.pe-canvas-mask{position:absolute;inset:0}
 .pe-canvas-draw{cursor:crosshair}
@@ -1052,6 +1062,30 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
   font-size:2.4rem;
   opacity:.35;
 }
+
+/* ── App Lock (fingerprint / Face ID) gate ──────────────────────── */
+/* Fully opaque and above everything else (incl. the screenshot-blur
+   overlay and offline banner) — this is the whole point: nothing behind
+   it should be visible or reachable until the person unlocks. */
+#applock-screen{
+  position:fixed;inset:0;z-index:999999;
+  background:var(--bg,#050d0c);
+  display:flex;align-items:center;justify-content:center;
+  padding:24px;
+}
+.applock-card{
+  display:flex;flex-direction:column;align-items:center;text-align:center;
+  gap:10px;max-width:320px;
+}
+.applock-icon{
+  width:72px;height:72px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--bg3,#0d1a18);color:var(--teal,#2dd4bf);
+  margin-bottom:6px;
+}
+.applock-title{font-size:1.05rem;font-weight:600;color:var(--text);}
+.applock-sub{font-size:.8rem;color:var(--text2);margin-bottom:10px;}
+.applock-btn{min-width:160px;}
 
 /* ── Optimistic upload progress bar ─────────────────────────────── */
 .msg-upload-progress{
