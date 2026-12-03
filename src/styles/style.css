@@ -1085,7 +1085,16 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
 }
 .applock-title{font-size:1.05rem;font-weight:600;color:var(--text);}
 .applock-sub{font-size:.8rem;color:var(--text2);margin-bottom:10px;}
-.applock-btn{min-width:160px;}
+.applock-btn{
+  min-width:200px;padding:15px 28px;border:none;border-radius:var(--r2,14px);
+  background:var(--teal);color:var(--bg);font-family:var(--fui);
+  font-size:.77rem;font-weight:800;letter-spacing:3px;cursor:pointer;
+  transition:background var(--fast,.15s) ease,transform var(--fast,.15s) var(--spring,ease),
+             opacity var(--fast,.15s) ease,box-shadow var(--fast,.15s) ease;
+}
+.applock-btn:hover{background:var(--teal2);transform:translateY(-1px);box-shadow:0 8px 28px rgba(78,205,196,.42)}
+.applock-btn:active{transform:translateY(0)}
+.applock-btn:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
 
 /* ── Optimistic upload progress bar ─────────────────────────────── */
 .msg-upload-progress{

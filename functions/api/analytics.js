@@ -15,11 +15,6 @@
  *        Always answers 200 "ok": analytics must never affect the app.
  * READ   GET  /api/analytics?days=30        (Authorization: Bearer ADMIN_ACCESS)
  *        → { source, room_created, message_sent, totals, days, rollup, ts }
- * DEBUG  GET  /api/analytics?debug=1        (Authorization: Bearer ADMIN_ACCESS)
- *        End-to-end self-test: config → OAuth → a real Firestore write →
- *        readback, reporting exactly which step failed and why. Use this
- *        first if READ looks empty/wrong — it won't tell you WHY, since a
- *        write failure never affects the app and is never exposed there.
  * MIGRATE POST /api/analytics?action=migrate&cursor=…   (Bearer ADMIN_ACCESS)
  *        One-off import of the old KV counters. Repeat with the returned
  *        `cursor` until it reports done:true. Safe to re-run.
@@ -35,7 +30,7 @@
 
 'use strict';
 
-import { CLIENT_EVENTS, recordEvents, readStats, migrateKv, registryAdmin, diagnose } from '../_lib/analytics-store.js';
+import { CLIENT_EVENTS, recordEvents, readStats, migrateKv, registryAdmin } from '../_lib/analytics-store.js';
 import { migrateFeedback } from '../_lib/feedback-migrate.js';
 
 const CORS = { 'Access-Control-Allow-Origin': '*' };
@@ -83,17 +78,6 @@ export async function onRequest(ctx) {
   // ── GET — read stats (admin only) ─────────────────────────────────────────
   if (request.method === 'GET') {
     if (!authorized(request, env)) return json({ error: 'Unauthorized' }, 401);
-
-    // ?debug=1 — end-to-end self-test (config → OAuth → a real Firestore
-    // write → readback), reporting exactly which step failed and why.
-    // Everything else here either returns cached/aggregate data or
-    // deliberately swallows write failures (POST always answers the
-    // browser 200 "ok" — see recordEvents' doc comment) so this is the
-    // only path that will actually tell you *why* events aren't landing.
-    if (url.searchParams.get('debug') === '1') {
-      try { return json(await diagnose(env)); }
-      catch (e) { return json({ ok: false, step: 'unexpected', detail: String(e && e.message || e) }, 500); }
-    }
 
     if (registryAdmin(env)) {
       try {

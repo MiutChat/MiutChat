@@ -581,6 +581,30 @@
           <label for="enter-to-send-toggle" class="toggle"></label>
         </div>
       </div>
+      <div id="approval-setting-row" class="setting-item" style="display:none">
+        <div class="setting-label-group">
+          <label>APPROVAL GATE</label>
+          <span class="setting-sublabel">New members must be approved by admin</span>
+        </div>
+        <div class="toggle-wrap">
+          <input type="checkbox" id="approval-toggle" />
+          <label for="approval-toggle" class="toggle"></label>
+        </div>
+      </div>
+      <div id="approval-warning" class="setting-warning" style="display:none">
+        <svg viewBox="0 0 20 20" fill="none" width="14" height="14"><path d="M10 2.5 18 17H2L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8v3.5M10 14v.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <span>Anyone with the room code can join without approval</span>
+      </div>
+      <div id="members-manage-row" class="setting-item" style="display:none">
+        <div class="setting-label-group">
+          <label>MEMBER CONTROLS</label>
+          <span class="setting-sublabel">Let every member remove users and edit settings</span>
+        </div>
+        <div class="toggle-wrap">
+          <input type="checkbox" id="members-manage-toggle" />
+          <label for="members-manage-toggle" class="toggle"></label>
+        </div>
+      </div>
       <div class="setting-item setting-item-stack">
         <div class="setting-label-group">
           <label>TEXT SIZE</label>
@@ -621,30 +645,6 @@
         <div class="toggle-wrap">
           <input type="checkbox" id="applock-toggle" />
           <label for="applock-toggle" class="toggle"></label>
-        </div>
-      </div>
-      <div id="approval-setting-row" class="setting-item" style="display:none">
-        <div class="setting-label-group">
-          <label>APPROVAL GATE</label>
-          <span class="setting-sublabel">New members must be approved by admin</span>
-        </div>
-        <div class="toggle-wrap">
-          <input type="checkbox" id="approval-toggle" />
-          <label for="approval-toggle" class="toggle"></label>
-        </div>
-      </div>
-      <div id="approval-warning" class="setting-warning" style="display:none">
-        <svg viewBox="0 0 20 20" fill="none" width="14" height="14"><path d="M10 2.5 18 17H2L10 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8v3.5M10 14v.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        <span>Anyone with the room code can join without approval</span>
-      </div>
-      <div id="members-manage-row" class="setting-item" style="display:none">
-        <div class="setting-label-group">
-          <label>MEMBER CONTROLS</label>
-          <span class="setting-sublabel">Let every member remove users and edit settings</span>
-        </div>
-        <div class="toggle-wrap">
-          <input type="checkbox" id="members-manage-toggle" />
-          <label for="members-manage-toggle" class="toggle"></label>
         </div>
       </div>
 
@@ -703,7 +703,8 @@
           <option value="30000">30s</option>
           <option value="300000">5 min</option>
           <option value="3600000">1 hour</option>
-          <option value="86400000" selected>24 hours</option>
+          <option value="21600000">6 hours</option>
+          <option value="43200000" selected>12 hours</option>
         </select>
         <div class="dd" data-for="ttl-select" data-label="Message expiry"></div>
       </div>
@@ -718,14 +719,18 @@
           <option value="300000" selected>5 min</option>
           <option value="1800000">30 min</option>
           <option value="3600000">1 hour</option>
+          <option value="43200000">12 hours</option>
           <option value="86400000">24 hours</option>
-          <option value="604800000">7 days</option>
+          <option value="172800000">48 hours</option>
         </select>
         <div class="dd" data-for="room-ttl-select" data-label="Room expiry"></div>
       </div>
 
-      <button class="btn-join small" style="margin-top:16px">
-        SAVE SETTINGS
+      <!-- Every control in this panel saves itself the moment you change
+           it, so there's nothing left to "save" in a batch — this is just
+           a plain close affordance, not a persistence step. -->
+      <button class="btn-join small" id="settings-done-btn" style="margin-top:16px">
+        DONE
       </button>
 
       <div class="setting-item" id="install-app-row" style="display:none; margin-top:8px">

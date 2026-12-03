@@ -785,16 +785,10 @@ function _syncAppearanceControls() {
   });
 }
 
-// Most settings-modal toggles only mutate state.prefs in memory and rely on
-// saveSettings() (bound to the modal's one "Save" button down at the
-// bottom) to actually persist. That's fine for a block of settings you
-// review together, but a quick flip of text size or lite mode (applied
-// instantly, right there, with no visible "unsaved" indicator) reads as a
-// standalone action, and closing the modal any other way (the × button,
-// tapping the backdrop) silently discarded it. These now persist the
-// moment they're changed, the same way push-notification's toggle already
-// did; the Save button still works for everything else in the modal, it's
-// just no longer the only way these two actually stick.
+// Every setting in the modal now persists itself the instant it changes —
+// there's no longer a single catch-all "Save" button it depends on, so
+// closing the modal any way (the × button, tapping the backdrop, or the
+// panel's own Done button) never silently discards anything.
 function _persistPrefs() {
   try { localStorage.setItem(CONFIG.PREFS_KEY, JSON.stringify(state.prefs)); } catch {}
 }
@@ -892,7 +886,7 @@ function _showAppLockScreen() {
       </div>
       <div class="applock-title">MIUT is locked</div>
       <div class="applock-sub">Unlock with your fingerprint or face to continue</div>
-      <button type="button" class="send-btn applock-btn" id="applock-unlock-btn" style="position:static">Unlock</button>
+      <button type="button" class="applock-btn" id="applock-unlock-btn">Unlock</button>
     </div>`;
   document.body.appendChild(el);
   const tryUnlock = async () => {
@@ -924,26 +918,48 @@ function setLiteMode(on) {
   _persistPrefs();
 }
 
+// How long a tapped spoiler stays visible before it conceals itself again —
+// a "flash" reveal (like peeking at a blocked-out answer) rather than a
+// permanent one-way reveal. Each element tracks its own pending hide timer
+// so repeated taps keep resetting the clock instead of racing each other.
+const _SPOILER_REVEAL_MS = 5000;
+const _spoilerTimers = new WeakMap();
+
 function _revealSpoiler(el) {
   el.classList.add('revealed');
   el.removeAttribute('role');
   el.removeAttribute('tabindex');
   el.removeAttribute('aria-label');
+  const existing = _spoilerTimers.get(el);
+  if (existing) clearTimeout(existing);
+  _spoilerTimers.set(el, setTimeout(() => _concealSpoiler(el), _SPOILER_REVEAL_MS));
+}
+
+function _concealSpoiler(el) {
+  _spoilerTimers.delete(el);
+  el.classList.remove('revealed');
+  el.setAttribute('role', 'button');
+  el.setAttribute('tabindex', '0');
+  el.setAttribute('aria-label', 'Spoiler, activate to reveal');
 }
 
 function _onSpoilerClick(e) {
   const el = e.target.closest?.('.msg-spoiler');
-  if (!el || el.classList.contains('revealed')) return;
+  if (!el) return;
   e.preventDefault();
   e.stopPropagation();
+  // Tapping a revealed spoiler hides it again early; tapping a hidden one
+  // reveals it (and starts/restarts the auto-hide timer).
+  if (el.classList.contains('revealed')) { _concealSpoiler(el); return; }
   _revealSpoiler(el);
 }
 
 function _onSpoilerKey(e) {
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const el = e.target.closest?.('.msg-spoiler');
-  if (!el || el.classList.contains('revealed')) return;
+  if (!el) return;
   e.preventDefault();
+  if (el.classList.contains('revealed')) { _concealSpoiler(el); return; }
   _revealSpoiler(el);
 }
 
@@ -5769,6 +5785,14 @@ export async function renderMsg(data, docId, insertBeforeEl) {
   // Wire reply button — supports text and media messages
   wrap.querySelector('.msg-reply-btn:not(.msg-react-btn)')?.addEventListener('click', e => {
     e.stopPropagation();
+    // Toggle: tapping the arrow again on the message you're ALREADY
+    // replying to cancels the reply, instead of just re-running setReply
+    // on itself — which looked identical on screen and read as "tapping it
+    // again doesn't close it".
+    if (_replyTo && !_editingDocId && _replyTo.docId === wrap.dataset.docId) {
+      clearReply();
+      return;
+    }
     if (plainText !== null) {
       setReply(data.senderName || 'Someone', plainText, wrap.dataset.docId);
     } else if (data.type && data.type !== 'system') {
@@ -6420,8 +6444,17 @@ function renderReactionsInto(container, reactions, docId) {
   });
 }
 function showInlineActions(wrap, docId, plainText, msgTs, isMine) {
-  // Remove any existing strip
-  document.querySelectorAll('.msg-action-strip').forEach(s => s.remove());
+  // Toggle: tapping the React button again while ITS OWN strip is already
+  // open should close it. Before this, any open strip was unconditionally
+  // thrown away and a fresh (identical-looking) one opened in its place,
+  // which — for a repeat tap on the same message — read as "the button
+  // doesn't close it" since nothing visibly changed.
+  const existing = document.querySelector('.msg-action-strip');
+  if (existing) {
+    const wasForThisWrap = existing._forWrap === wrap;
+    existing.remove();
+    if (wasForThisWrap) return;
+  }
   if (navigator.vibrate) try { navigator.vibrate(18); } catch {}
 
   // docId is a snapshot from the moment this strip opened. If the message
@@ -6439,6 +6472,7 @@ function showInlineActions(wrap, docId, plainText, msgTs, isMine) {
 
   const strip = document.createElement('div');
   strip.className = 'msg-action-strip';
+  strip._forWrap = wrap; // identity used by the toggle check above
 
   // ── Emoji row — familiar chat-app style ─────────────────────────
   const emojiRow = document.createElement('div');
@@ -7523,11 +7557,6 @@ function openSettings() {
 function closeSettings() { $('settings-modal').style.display = 'none'; }
 function closeModal(e)   { if (e.target.classList.contains('modal-overlay')) closeSettings(); }
 
-function saveSettings() {
-  localStorage.setItem(CONFIG.PREFS_KEY, JSON.stringify(state.prefs));
-  toast('Settings saved', '', 'ok'); closeSettings();
-}
-
 function toggleSoundAlerts()   { state.prefs.sound         = $('sound-toggle').checked; _persistPrefs(); }
 // Push isn't a plain stored pref like the others — flipping it has to
 // actually call the browser's permission/subscription APIs (in
@@ -8248,8 +8277,8 @@ function _wireAllHandlers() {
   const inviteRotateBtn = document.querySelector('#invite-rotate-row .btn-rotate-key');
   if (inviteRotateBtn) inviteRotateBtn.addEventListener('click', () => { rotateInviteLink(); closeSettings(); });
 
-  const saveBtn = document.querySelector('#settings-modal .btn-join');
-  if (saveBtn) saveBtn.addEventListener('click', () => saveSettings());
+  const settingsDoneBtn = $('settings-done-btn');
+  if (settingsDoneBtn) settingsDoneBtn.addEventListener('click', () => closeSettings());
 
   const installBtn = document.querySelector('#install-app-row .btn-rotate-key');
   if (installBtn) installBtn.addEventListener('click', () => triggerPWAInstall());
@@ -8272,7 +8301,7 @@ Object.assign(window, {
   switchJoinTab, handleCreate, handleEnter, toggleVis, updateEntropyMeter, _wireEntropyListeners,
   _wireAllHandlers,
   cancelJoinRequest, checkInviteCode, joinFromInvite, cancelInvite,
-  handleLogout, openSettings, closeSettings, closeModal, saveSettings,
+  handleLogout, openSettings, closeSettings, closeModal,
   toggleSoundAlerts, toggleEnterToSend, toggleApprovalGate, rotateKey, rotateInviteLink,
   triggerPWAInstall, copyRoomCode, shareRoomLink, toggleSearch, doSearch,
   handleKey, handleTyping, clearReply,
