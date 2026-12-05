@@ -61,9 +61,17 @@
   <link rel="preconnect" href="https://www.gstatic.com" />
   <link rel="preconnect" href="https://firestore.googleapis.com" />
   <link rel="dns-prefetch" href="https://identitytoolkit.googleapis.com" />
+  <!-- This used to load via the media="print" + onload="this.media='all'"
+       trick to avoid blocking first paint. That onload= is an inline event
+       handler attribute, which a script-src CSP (added alongside this
+       comment) blocks unless script-src allows 'unsafe-inline' — and
+       weakening script-src for the whole app just to save this one
+       non-critical stylesheet from blocking isn't a good trade. The
+       rel="preload" above already gets the fetch started immediately in
+       parallel, so the actual render-blocking cost of loading it plainly
+       here is small. -->
   <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Syne:wght@400;600;700;800&display=swap"/>
-  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Syne:wght@400;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Syne:wght@400;600;700;800&display=swap" rel="stylesheet" /></noscript>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Syne:wght@400;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.min.css" />
 </head>
 <body>
@@ -726,13 +734,6 @@
         </select>
         <div class="dd" data-for="room-ttl-select" data-label="Room expiry"></div>
       </div>
-
-      <!-- Every control in this panel saves itself the moment you change
-           it, so there's nothing left to "save" in a batch — this is just
-           a plain close affordance, not a persistence step. -->
-      <button class="btn-join small" id="settings-done-btn" style="margin-top:16px">
-        DONE
-      </button>
 
       <div class="setting-item" id="install-app-row" style="display:none; margin-top:8px">
         <div class="setting-label-group">

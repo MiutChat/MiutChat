@@ -4426,6 +4426,10 @@ function _toggleSelectMsg(docId, el) {
     _selectedIds.add(docId);
     el.classList.add('selected');
   }
+  // Deselecting your way down to zero should just leave select mode
+  // entirely, rather than sitting there showing "0 selected" with the
+  // action bar still up and nothing left to act on.
+  if (_selectedIds.size === 0) { _exitSelectMode(); return; }
   _updateSelectBar();
 }
 
@@ -5826,20 +5830,56 @@ export async function renderMsg(data, docId, insertBeforeEl) {
 
     targets.forEach(el => {
       let pressTimer = null;
+      let touchDown = false;
+      let pressFired = false;
       el.addEventListener('touchstart', () => {
+        touchDown = true;
+        pressFired = false;
         pressTimer = setTimeout(() => {
           pressTimer = null;
+          pressFired = true;
           if (wrap.classList.contains('deleted')) return; // no react/reply/edit on a tombstone
           if (navigator.vibrate) navigator.vibrate(18);
-          showInlineActions(wrap, docId, plainText, data.ts, isMine);
+          // This fires mid-hold — the finger is still down — so give
+          // showInlineActions a promise that resolves once THIS touch
+          // actually lifts, so its close listener isn't armed against the
+          // touchend we're about to generate ourselves.
+          const releaseP = touchDown ? new Promise(res => {
+            const done = () => { touchDown = false; res(); };
+            el.addEventListener('touchend', done, { once: true, passive: true });
+            el.addEventListener('touchcancel', done, { once: true, passive: true });
+          }) : null;
+          showInlineActions(wrap, docId, plainText, data.ts, isMine, releaseP);
         }, 480);
       }, { passive: true });
-      el.addEventListener('touchend',  () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }, { passive: true });
+      el.addEventListener('touchend',  () => { touchDown = false; if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }, { passive: true });
       el.addEventListener('touchmove', () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }, { passive: true });
       el.addEventListener('contextmenu', e => {
         e.preventDefault();
         if (wrap.classList.contains('deleted')) return;
         showInlineActions(wrap, docId, plainText, data.ts, isMine);
+      });
+
+      // Double-tap (or double-click) → quick 👍 react, the same gesture
+      // most chat apps use. Works off 'click', which fires once for both
+      // a real mouse click and a completed tap (the viewport's
+      // user-scalable=no/maximum-scale=1.0 already disables the browser's
+      // own double-tap-to-zoom, so this sees two clean, separate clicks
+      // rather than having the second one swallowed as a zoom gesture).
+      // Skips the click that follows a long-press on the same touch —
+      // that gesture already did its own thing (opened the action strip).
+      let lastTapTs = 0;
+      el.addEventListener('click', () => {
+        if (pressFired) { pressFired = false; return; }
+        const now = Date.now();
+        if (now - lastTapTs < 300) {
+          lastTapTs = 0;
+          if (wrap.classList.contains('deleted')) return;
+          if (navigator.vibrate) navigator.vibrate(14);
+          toggleReaction(wrap.dataset.docId || docId, '👍');
+        } else {
+          lastTapTs = now;
+        }
       });
     });
   }
@@ -6443,7 +6483,7 @@ function renderReactionsInto(container, reactions, docId) {
     container.appendChild(btn);
   });
 }
-function showInlineActions(wrap, docId, plainText, msgTs, isMine) {
+function showInlineActions(wrap, docId, plainText, msgTs, isMine, readyPromise) {
   // Toggle: tapping the React button again while ITS OWN strip is already
   // open should close it. Before this, any open strip was unconditionally
   // thrown away and a fresh (identical-looking) one opened in its place,
@@ -6742,11 +6782,27 @@ function showInlineActions(wrap, docId, plainText, msgTs, isMine) {
     }
   };
   const closeKey = e => { if (e.key === 'Escape') { strip.remove(); document.removeEventListener('keydown', closeKey); } };
-  setTimeout(() => {
+  // Arm the "tap outside to close" listeners once it's actually safe to.
+  // For the ordinary ways of opening this (a plain click, a contextmenu
+  // event) the triggering event has fully finished dispatching by the
+  // time we get here, so a short buffer is enough. A long-press is
+  // different: it fires mid-hold, with the finger that triggered it
+  // usually still down — so the close listener, armed on a flat timer,
+  // would catch THAT SAME finger's eventual lift (a touchend's
+  // synthesized click) as "tapped outside" and close the strip the
+  // instant it appeared. The long-press caller passes a promise that only
+  // resolves once its triggering touch has actually ended, so we wait
+  // that out first; every other caller gets the old short-buffer timing.
+  const arm = () => {
     document.addEventListener('click', close);
     document.addEventListener('touchstart', close, { passive: true });
     document.addEventListener('keydown', closeKey);
-  }, 60);
+  };
+  if (readyPromise && typeof readyPromise.then === 'function') {
+    readyPromise.then(() => setTimeout(arm, 60));
+  } else {
+    setTimeout(arm, 60);
+  }
 }
 
 function fmtEditSecs(s) {
@@ -8276,9 +8332,6 @@ function _wireAllHandlers() {
 
   const inviteRotateBtn = document.querySelector('#invite-rotate-row .btn-rotate-key');
   if (inviteRotateBtn) inviteRotateBtn.addEventListener('click', () => { rotateInviteLink(); closeSettings(); });
-
-  const settingsDoneBtn = $('settings-done-btn');
-  if (settingsDoneBtn) settingsDoneBtn.addEventListener('click', () => closeSettings());
 
   const installBtn = document.querySelector('#install-app-row .btn-rotate-key');
   if (installBtn) installBtn.addEventListener('click', () => triggerPWAInstall());
