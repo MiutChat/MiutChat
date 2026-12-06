@@ -256,6 +256,7 @@ let _pubKeyB64     = null;
 let _seenDocIds        = new Set();   // canary: detect Firestore injection replay
 let _integrityViolations = 0;         // count of failed signature verifications
 let _sessionHmacKey    = null;        // per-session HMAC key for local integrity
+let _sessionToken      = null;        // HMAC over the last known-good {id,role,joinedAt}
 let _lastEpochRotate   = 0;           // timestamp of last epoch rotation
 let _readReceiptTimer  = null;        // debounce handle for bulk read-receipt writes
 let _pendingReadAcks   = new Set();   // docIds queued to be marked as read
@@ -2279,8 +2280,12 @@ function bootApp() {
   // Set solo hint code
   const sc = $('solo-code'); if (sc) sc.textContent = state.roomCode;
 
-  // Advanced security init
-  _initSessionHmac().catch(() => {});
+  // Advanced security init. _resignSession() mints a fresh integrity token
+  // against state.me as it stands right now (role/approval already
+  // finalized above) — this is the one point every boot/rejoin/approval
+  // path funnels through, so it alone covers all of those without needing
+  // a separate call at each one.
+  _initSessionHmac().then(() => _resignSession()).catch(() => {});
   _initAntiCapture();
   _startExpirySweep();
   // Catches any expired backlog older than what gets paginated in below —
@@ -2560,7 +2565,7 @@ async function promoteToAdmin(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'admin' });
-    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true, silent: true, icon: 'star' });
     _logModeration('promoted', uid, name);
     toast(`${name} is now Admin`, '', 'star');
   } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
@@ -2587,7 +2592,7 @@ async function demoteMember(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'member' });
-    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true, silent: true, icon: 'dot' });
     _logModeration('demoted', uid, name);
     toast(`${name} is now a member`, '', 'ok');
   } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
@@ -2619,7 +2624,7 @@ async function blockMember(uid, name) {
     await roomRef.collection('members').doc(uid).update({
       online: false, approved: false, blocked: true,
     }).catch(() => {}); // best-effort — the block list above is what actually matters for re-entry
-    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true, silent: true, icon: 'trash' });
     // Force-rotate now rather than waiting for the reactive "member left"
     // trigger — that path depends on a live presence listener noticing the
     // departure, which (per a real bug already fixed once) doesn't
@@ -2677,6 +2682,20 @@ async function openMemberDetail(uid, m) {
   const online = _isTrulyOnline(uid, m);
   statusEl.textContent = online ? '● Online' : 'Offline';
   statusEl.className = 'md-row-value ' + (online ? 'status-online' : 'status-offline');
+
+  // Last-seen is only meaningful while they're offline — while online it'd
+  // just duplicate "● Online" a row down, so the row stays hidden then.
+  const lastSeenRow = $('md-lastseen-row'), lastSeenEl = $('md-lastseen');
+  if (lastSeenRow && lastSeenEl) {
+    const seenMs = isMe ? Date.now() : _hbMillis(m.lastSeen); // "you" are always current
+    if (online || !seenMs) {
+      lastSeenRow.style.display = 'none';
+    } else {
+      lastSeenRow.style.display = '';
+      lastSeenEl.textContent = _fmtLastSeen(seenMs);
+      lastSeenEl.title = new Date(seenMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    }
+  }
 
   const approvalEl = $('md-approval');
   if (m.blocked) { approvalEl.textContent = 'Blocked'; approvalEl.className = 'md-row-value status-blocked'; }
@@ -2868,6 +2887,38 @@ async function _verifySession(me, token) {
     const buf = new TextEncoder().encode(`${me.id}|${me.role}|${me.joinedAt}`);
     return await crypto.subtle.verify('HMAC', _sessionHmacKey, _b64uDec(token), buf);
   } catch { return false; }
+}
+
+// Re-signs _sessionToken against the CURRENT state.me. Call this at every
+// point the app itself legitimately establishes or changes state.me's
+// identity/role — otherwise a real promotion/demotion would make the next
+// _checkSessionIntegrity() call below indistinguishable from an actual
+// attack and force a false-positive logout.
+async function _resignSession() {
+  _sessionToken = await _signSession(state.me);
+}
+
+// The actual tamper check: recomputes the HMAC from whatever state.me
+// currently holds and compares it against the token minted the last time
+// the app itself (not a memory patch) set state.me's id/role/joinedAt. A
+// mismatch means something changed state.me's identity outside every path
+// this file itself re-signs through — e.g. a devtools/extension/injected-
+// script mutation of state.me.role mid-session — and is treated as a
+// confirmed integrity violation, not a glitch to retry past.
+async function _checkSessionIntegrity() {
+  if (!_sessionToken || !state.me) return; // nothing to check yet
+  const ok = await _verifySession(state.me, _sessionToken);
+  if (ok) return;
+  _integrityViolations++;
+  _log('error', `[MIUT] Session integrity check failed (#${_integrityViolations}) — state.me was altered outside a trusted re-sign path.`);
+  // Don't keep operating on a session we can no longer vouch for: drop the
+  // local session and send the person back to the join screen rather than
+  // silently continuing with (possibly attacker-controlled) role/identity
+  // state. This mirrors handleBlocked()'s own "stop trusting this session"
+  // behavior rather than inventing a new recovery path.
+  try { localStorage.removeItem(CONFIG.SESSION_KEY); } catch {}
+  toast('Session ended', 'Something changed your session unexpectedly, so it was closed for safety.', 'err');
+  location.reload();
 }
 
 // ─── Canary injection detector ────────────────────────────────────────────────
@@ -3302,7 +3353,7 @@ async function _autoRotateEpoch(reason) {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
     _msgsSinceEpoch = 0;
-    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`);
+    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`, null, null, { silent: true, icon: 'key' });
   } catch (e) {
     // This used to fail completely silently. Auto-rotation on a member
     // leaving is the ONLY mechanism this app has for cutting off a departed
@@ -3334,7 +3385,7 @@ async function rotateKey() {
   try {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
-    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`);
+    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`, null, null, { silent: true, icon: 'key' });
     toast('Key rotated', `Epoch ${newEpoch} now active`, 'key');
   } catch(e) { errToast('Couldn\u2019t rotate the key', e); }
 }
@@ -3385,6 +3436,12 @@ async function loadCachedMessages() {
       cachedHigh = cached.reduce((m, r) => Math.max(m, r.ts || 0), 0);
       _lastCachedTs = Math.max(_lastCachedTs, cachedHigh);
       scrollBottom();
+      // Whatever's already on screen the instant the room opens (cached
+      // history, before any scroll or new live message) needs acking too —
+      // otherwise a short room nobody scrolls in never gets its last
+      // screenful of history marked read until something else happens to
+      // trigger a scan.
+      setTimeout(_markVisibleAsRead, 300);
     }
   } catch (e) {}
 
@@ -3463,7 +3520,7 @@ async function fetchHistoryOnce(code, cachedHigh = 0) {
     }
 
     _healChunksSoon();
-    if (hasNew) scrollBottom();
+    if (hasNew) { scrollBottom(); setTimeout(_markVisibleAsRead, 300); }
 
     // Show "load earlier" button if there are more messages
     if (!cachedHigh) _updateLoadEarlierBtn();
@@ -3548,6 +3605,23 @@ function _hbMillis(v) {
   if (!v) return 0;
   if (typeof v.toMillis === 'function') return v.toMillis();
   return typeof v === 'number' ? v : 0;
+}
+
+// Friendly "last seen" phrasing for the member-detail modal — used instead
+// of a raw timestamp because "3 minutes ago" is what people actually want
+// to know, with the full date/time still available on hover via title=.
+function _fmtLastSeen(ms) {
+  if (!ms) return null;
+  const diff = Date.now() - ms;
+  if (diff < 0) return 'just now'; // clock skew guard
+  const m = Math.floor(diff / 60000);
+  if (m < 1)  return 'just now';
+  if (m < 60) return `${m} minute${m === 1 ? '' : 's'} ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} hour${h === 1 ? '' : 's'} ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7)  return `${d} day${d === 1 ? '' : 's'} ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 function _isLiveMember(m, uid, myId, now) {
@@ -3875,7 +3949,7 @@ export function startChatListeners() {
               // PART 5: afterReceive hook
               let _rcvPayload = { id, data };
               if (typeof runHooks === 'function') _rcvPayload = await runHooks('afterReceive', _rcvPayload);
-              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id);
+              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id, undefined, { live: true });
             } // end trackNonce
           } // end validateMessageTimestamp
           hasNew = true;
@@ -3992,6 +4066,7 @@ function renderMembers(snap) {
     // D7: Live-update own role if promoted while in the room
     if (doc.id === state.me?.id && m.role === 'admin' && !_isAdmin) {
       _isAdmin = true; state.me.role = 'admin'; saveSession();
+      _resignSession(); // legitimate role change — re-anchor the integrity token to it
       updateAdminBadge();
       toast('You are now an admin ◆', 'You can approve new members.', 'star');
     }
@@ -4553,15 +4628,36 @@ function closeMsgInfo() {
 async function _showMsgInfo(docId) {
   const overlay = $('msg-info-modal');
   if (!overlay || !state.roomCode || !db) return;
+  // Open the modal immediately with a loading state, THEN fetch — tapping
+  // "message info" used to do the opposite (fetch the message doc, then
+  // separately fetch every reader's name, all before anything appeared),
+  // so on a slow connection the tap looked like it did nothing for a
+  // second or more. Showing the shell first makes the tap feel instant;
+  // the spinner fills in underneath it the moment each round-trip resolves.
+  const rowsEl = $('mi-rows');
+  rowsEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
+  $('mi-readby-label').style.display = 'none';
+  $('mi-readers').innerHTML = '';
+  overlay.style.display = 'flex';
+
   let data;
   try {
     const snap = await db.collection('rooms').doc(state.roomCode).collection('messages').doc(docId).get();
     data = snap.exists ? snap.data() : null;
   } catch {
+    if (overlay.style.display === 'none') return; // closed while the fetch was in flight
+    rowsEl.innerHTML = '';
     toast('Message info', "Couldn't load the details. Please try again.", 'err');
+    closeMsgInfo();
     return;
   }
-  if (!data) { toast('Message info', 'This message no longer exists.', 'warn'); return; }
+  if (overlay.style.display === 'none') return; // closed before the fetch resolved — don't resurrect it
+  if (!data) {
+    rowsEl.innerHTML = '';
+    toast('Message info', 'This message no longer exists.', 'warn');
+    closeMsgInfo();
+    return;
+  }
 
   const sentMs = _createdMs(data) || data.ts || 0;
   const readBy = data.readBy || {};
@@ -4606,18 +4702,28 @@ async function _showMsgInfo(docId) {
     if (!readerIds.length) {
       readersEl.innerHTML = '<div class="mi-empty">Nobody has read this yet</div>';
     } else {
-      const people = await Promise.all(readerIds.map(async uid => {
+      // Rows above are already visible at this point (STATUS already says
+      // "Read by N") — this is just filling in names underneath, so a
+      // small inline spinner here (not a full re-blank of the modal) keeps
+      // what's already shown in place while it resolves.
+      readersEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
+      // Earliest reader first — reads top-to-bottom like a timeline of who
+      // saw it and when, rather than an arbitrary object-key order.
+      const sortedReaderIds = [...readerIds].sort((a, b) => (readBy[a] || 0) - (readBy[b] || 0));
+      const people = await Promise.all(sortedReaderIds.map(async uid => {
         try {
           const m = await db.collection('rooms').doc(state.roomCode).collection('members').doc(uid).get();
-          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room' };
-        } catch { return { name: 'Member' }; }
+          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room', readAt: readBy[uid] };
+        } catch { return { name: 'Member', readAt: readBy[uid] }; }
       }));
-      readersEl.innerHTML = people.map(p =>
-        `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span></div>`
-      ).join('');
+      if (overlay.style.display === 'none') return; // closed while reader names were loading
+      readersEl.innerHTML = people.map(p => {
+        const when = p.readAt ? _fmtLastSeen(p.readAt) : '';
+        const full = p.readAt ? new Date(p.readAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+        return `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span>${when ? `<span class="mi-reader-time" title="${esc(full)}">${esc(when)}</span>` : ''}</div>`;
+      }).join('');
     }
   }
-  overlay.style.display = 'flex';
 }
 
 // ─── Audit log viewer ─────────────────────────────────────────────────────────
@@ -4913,6 +5019,11 @@ function startHeartbeat() {
         if (document.hidden) return;
         db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id)
           .update({ online: true, lastSeen: ts_now() }).catch(() => {});
+        // Catches a memory-patching attacker changing state.me's id/role
+        // mid-session without going through a trusted re-sign path — see
+        // _checkSessionIntegrity's own comment for exactly what this does
+        // and doesn't catch.
+        _checkSessionIntegrity().catch(() => {});
       });
       schedule();
     }, _heartbeatDelay());
@@ -5009,16 +5120,42 @@ document.addEventListener('visibilitychange', () => {
 // responsibility for the same user-facing notification is worth removing
 // outright rather than leaving as a latent double-fire risk.
 
+// Sends a `navigator.sendBeacon` to /api/presence-offline, which performs the
+// same {online:false, lastSeen} write server-side with a service account —
+// see that endpoint's own doc comment for exactly why a beacon is needed at
+// all (the direct Firestore write below needs an auth header sendBeacon
+// cannot attach, and is routinely killed mid-flight by page teardown before
+// it ever reaches the network). sendBeacon itself IS designed to survive
+// teardown, so this is what actually makes "closed the tab" show offline
+// promptly instead of only after CONFIG.PRESENCE_STALE_MS, without touching
+// the heartbeat interval (and its Firestore-write cost) at all.
+function _sendOfflineBeacon() {
+  if (!state.me || !state.roomCode || typeof navigator.sendBeacon !== 'function') return;
+  try {
+    const dbName = window.getCurrentDbName?.(state.roomCode) || 'miut-db0';
+    const blob = new Blob([JSON.stringify({ code: state.roomCode, uid: state.me.id, dbName })], { type: 'application/json' });
+    navigator.sendBeacon('/api/presence-offline', blob);
+  } catch {}
+}
+
+// Both events, deliberately: pagehide is the more reliable signal on mobile
+// Safari (see the pagehide listener above), beforeunload still fires first
+// on many desktop browsers. sendBeacon is safe to call more than once for
+// the same close — the server write is idempotent and cheap, and the
+// per-IP rate limit on this endpoint (functions/_middleware.js) comfortably
+// covers firing from both.
+window.addEventListener('pagehide', _sendOfflineBeacon);
 window.addEventListener('beforeunload', () => {
   if (!state.me || !state.roomCode || !db) return;
   clearMyTyping();
+  _sendOfflineBeacon();
   // Best-effort only — an async Firestore write started during beforeunload
   // frequently never completes before the page actually tears down, so this
-  // cannot be relied on to flip `online` to false promptly. That's fine: every
-  // UI surface that reads presence (_isTrulyOnline) treats `online` as stale
-  // once `lastSeen` is older than CONFIG.PRESENCE_STALE_MS regardless of
-  // whether this write ever lands, so a closed tab shows offline to everyone
-  // else within that window even when this call is silently dropped.
+  // cannot be relied on to flip `online` to false promptly on its own. Kept
+  // as a second attempt alongside the beacon above (belt and suspenders);
+  // either one landing is enough, and if neither does, every UI surface
+  // that reads presence (_isTrulyOnline) still treats `online` as stale once
+  // `lastSeen` is older than CONFIG.PRESENCE_STALE_MS as the final backstop.
   try {
     db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id)
       .update({ online: false, lastSeen: ts_now() }).catch(() => {});
@@ -5238,12 +5375,26 @@ async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
   const _sts  = Date.now();
   const _senc = await enc(text, _roomCode, _me.id);
   // senderId required by Firestore rules (hasAll check on messages create)
+  //
+  // opts.silent: this event shouldn't clutter the chat thread itself (key
+  // rotations, admin promote/demote, member-settings changes) — it still
+  // rides the exact same message doc/pipeline (so it still gets a durable
+  // audit-log entry below, still expires with the room's normal message
+  // TTL, still reaches every other member in real time), but renderMsg()
+  // keeps its chat bubble out of view (CSS, not omitted — so the existing
+  // TTL-sweep DOM scan still finds and cleans it up like any other message)
+  // and shows everyone else a toast instead. Join/rejoin/leave/create stay
+  // silent:false — those stay visible in chat AND still toast live.
+  // opts.icon picks the toast icon other members see for this event; when
+  // omitted, renderMsg() falls back to a sensible default by event kind.
   await db.collection('rooms').doc(_roomCode).collection('messages').add({
     type:      'system',
     enc:       _senc,
     senderId:  _me.id,   // ← required by security rules
     createdAt: ts_now(),
     ts:        _sts,
+    silent:    !!opts.silent,
+    icon:      opts.icon || null,
   }).catch(() => {});
 
   // Also mirror this notice into the durable audit log (see _logModeration
@@ -5641,7 +5792,7 @@ function _scheduleDecryptRetry(wrap, data, docId, onHealed) {
   setTimeout(tryOnce, _DECRYPT_RETRY_DELAYS_MS[0]);
 }
 
-export async function renderMsg(data, docId, insertBeforeEl) {
+export async function renderMsg(data, docId, insertBeforeEl, renderOpts = {}) {
   if (data?.readBy && state.me?.id && data.readBy[state.me.id]) _ackedIds.add(docId);
   const area = $('messages-area'); if (!area) return;
 
@@ -5665,7 +5816,15 @@ export async function renderMsg(data, docId, insertBeforeEl) {
 
   if (data.type === 'system') {
     const div = document.createElement('div');
-    div.className = 'msg-system';
+    // "silent" system events (key rotation, admin promote/demote, blocks,
+    // member-management-mode changes) still get a real DOM node — with its
+    // dataset below — so the existing TTL-sweep DOM scan still finds and
+    // cleans up this doc exactly like any other message; it's just hidden
+    // from view (see .msg-system-silent in style.css) so these no longer
+    // clutter the chat thread. They're still fully recorded: every sendSys
+    // call writes a durable, timestamped entry to the room's audit log
+    // (see openAuditLog), silent or not.
+    div.className = 'msg-system' + (data.silent ? ' msg-system-silent' : '');
     // data-ts/data-doc-id so _runExpirySweep (message TTL) can find and
     // delete this too — without these, system messages ("X joined",
     // "Key rotated", etc.) were completely invisible to that selector and
@@ -5680,6 +5839,14 @@ export async function renderMsg(data, docId, insertBeforeEl) {
     const text = await dec(data.enc, state.roomCode, data.senderId);
     div.innerHTML = `<span>${esc(text)}</span>`;
     _placeMsg(area, div, data, insertBeforeEl);
+    // Only toast for a genuinely live event (renderOpts.live, set only by
+    // the real-time listener's docChanges 'added' handler) from someone
+    // else — never while loading cached/history messages (that would toast
+    // about things that already happened, possibly minutes or days ago)
+    // and never for your own action (you already know you just did it).
+    if (renderOpts.live && !isMine) {
+      toast(text, '', data.icon || (data.silent ? 'dot' : 'user'));
+    }
     return;
   }
 
@@ -7084,10 +7251,17 @@ function initScrollFab() {
       if (fromBottom < 60) {
         hideScrollFab();
         _setUnreadCount(0);
-        _markVisibleAsRead();
       } else if (fromBottom > 120) {
         showScrollFab();
       }
+      // Read-acking must NOT be gated to "near the bottom" — someone who
+      // scrolls up to reread older history is genuinely reading those
+      // messages too, and they used to never get ticked as read because
+      // this was previously only called inside the fromBottom<60 branch
+      // above. _scanVisibleForReads() already only acks whatever's
+      // actually inside the viewport, so it's safe (and correct) to run on
+      // every scroll tick regardless of scroll position.
+      _markVisibleAsRead();
     });
   }, { passive: true });
   fab.addEventListener('click', () => { scrollBottom(); hideScrollFab(); });
@@ -7467,7 +7641,7 @@ async function _handoffAdminRole(roomCodeOverride, meOverride) {
       await db.collection('rooms').doc(_roomCode)
         .collection('members').doc(nextUid)
         .update({ role: 'admin' });
-      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me);
+      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me, { silent: true, icon: 'star' });
     }
   } catch {}
 }
@@ -7746,9 +7920,12 @@ function toggleMembersManage() {
       toast(
         on ? 'Member controls ON' : 'Member controls OFF',
         on ? 'Every member can now remove users and edit settings' : 'Only admins can manage the room',
-        on ? 'lock' : '🔓'
+        on ? 'lock' : 'shield'
       );
-      sendSys(on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`).catch(() => {});
+      sendSys(
+        on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`,
+        null, null, { silent: true, icon: 'shield' }
+      ).catch(() => {});
     })
     .catch(() => { const t = $('members-manage-toggle'); if (t) t.checked = !on; });
 }

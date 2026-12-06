@@ -275,6 +275,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .mi-reader-name{font-family:var(--fmono);font-size:.7rem;color:var(--text);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mi-reader-time{font-family:var(--fmono);font-size:.62rem;color:var(--text2);flex-shrink:0;white-space:nowrap}
 .mi-empty{font-family:var(--fmono);font-size:.68rem;color:var(--text3);padding:14px;text-align:center;border:1px dashed var(--border);border-radius:var(--r2)}
+.mi-loading{display:flex;align-items:center;justify-content:center;padding:18px}
 @media (max-width:380px){.mi-reader-time{display:none}}
 .md-action-btn:hover{background:var(--teal-dim)}
 .md-action-btn.danger{border-color:rgba(255,95,95,.4);color:var(--danger)}
@@ -377,6 +378,13 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-system{display:flex;justify-content:center;margin:6px 0;flex-shrink:0;animation:sys-in var(--slow) var(--out) both}
 @keyframes sys-in{from{opacity:0;transform:scaleX(.85)}to{opacity:1;transform:scaleX(1)}}
 .msg-system span{font-family:var(--fmono);font-size:.6rem;letter-spacing:1.5px;color:var(--text2);background:var(--bg2);border:1px solid var(--border2);padding:3px 18px;border-radius:100px}
+/* Key-rotation / admin-promote-demote / block / member-management-mode
+   events: kept in the DOM (so the existing message-TTL sweep still finds
+   and cleans them up like any other message) but not shown in the chat
+   thread itself — these are reviewable in the room's Audit Log instead,
+   and every member still gets a live toast when one happens. See sendSys()
+   / renderMsg() in app.js for the "silent" system-message mechanism. */
+.msg-system-silent{display:none}
 .load-earlier-btn{display:block;width:calc(100% - 32px);margin:8px 16px 4px;padding:9px 0;background:transparent;border:1px solid var(--border);border-radius:var(--r);color:var(--text2);font-family:var(--fui);font-size:.66rem;font-weight:700;letter-spacing:2px;flex-shrink:0;transition:background var(--fast) ease,color var(--fast) ease,transform var(--fast) var(--spring)}
 .load-earlier-btn:hover{background:rgba(78,205,196,.07);color:var(--teal)}
 .load-earlier-btn:disabled{opacity:.4;cursor:not-allowed}

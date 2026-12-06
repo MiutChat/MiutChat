@@ -1,7 +1,19 @@
 import { analyze, analyzeFile, configure } from './moderation-engine.js';
 import { LISTS, BLOCK, EXEMPT } from './moderation-data.js';
 
-configure({ LISTS, BLOCK, EXEMPT, PROFANITY: 'mask' });
+// PROFANITY: 'off' — casual swearing (the per-language word lists in
+// moderation-data.js: "fuck", "shit", "kurwa", "merde", etc. across 25+
+// languages) is no longer touched at all: no censoring, no strike, message
+// sends exactly as typed. This does NOT weaken anything else — hate speech
+// (BLOCK.hate), threats, CSAM-adjacent content, and illegal-goods/services
+// trade language are all detected by moderation-engine.js's analyze() as
+// their own 'block' tier, checked BEFORE the PROFANITY setting is even
+// consulted (see analyze()'s `if (ruleCat || blockHit)` check, which
+// returns immediately regardless of PROFANITY) — those still fully block
+// the message, exactly as before. This is the one setting that decides
+// "catch only illegal/immoral content, not the casual profanity friends
+// use with each other."
+configure({ LISTS, BLOCK, EXEMPT, PROFANITY: 'off' });
 
 const MESSAGES = {
   profanity: 'Bad words were replaced with stars.',

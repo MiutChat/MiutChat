@@ -115,6 +115,7 @@ const API_LIMITS = [
   { p: '/api/cleanup',        m: '*',    name: 'cleanup',     burst: 45, perMin: 60 },   // admin (Bearer secret). The GitHub Action calls it up to 40x back-to-back per run, so this must stay above that.
   { p: '/api/expire-room',    m: '*',    name: 'expire-room', burst: 5,  perMin: 10 },   // public; each call costs service-account reads
   { p: '/api/canary',         m: '*',    name: 'canary',      burst: 3,  perMin: 6  },   // writes KV (ban list)
+  { p: '/api/presence-offline', m: '*',  name: 'presence-off', burst: 20, perMin: 40 }, // fires on tab close (sendBeacon) — one per member per session is normal, a burst covers reconnect/retry churn
   { p: '/api/csp-report',     m: '*',    name: 'csp',         burst: 10, perMin: 20 },
   { p: '/api/config',         m: '*',    name: 'config',      burst: 30, perMin: 60 },
   { p: '/api/health',         m: '*',    name: 'health',      burst: 20, perMin: 60 },
