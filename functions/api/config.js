@@ -45,6 +45,7 @@
  * rather than imported, deliberately: a handful of lines kept in sync
  * beats an unverified cross-file import resolving correctly at deploy time.
  */
+import { appCheckConfig } from '../_lib/appcheck-config.js';
 function discoverShards(env) {
   const shards = [{
     name:   'miut-db0',
@@ -105,7 +106,8 @@ export async function onRequest(ctx) {
 
   const databases = discoverShards(env);
 
-  return new Response(JSON.stringify({ databases, announce: announceConfig(env) }), {
+  const appCheck = appCheckConfig(env);   // null unless APPCHECK_SITE_KEY is set → App Check stays OFF
+  return new Response(JSON.stringify({ databases, announce: announceConfig(env), ...(appCheck ? { appCheck } : {}) }), {
     status: 200,
     headers: {
       'Content-Type':  'application/json;charset=UTF-8',

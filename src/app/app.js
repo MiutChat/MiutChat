@@ -718,7 +718,9 @@ export function _log(level, ...args) { try { _sysConsole?.[level]?.(...args); } 
 const qs = sel => document.querySelector(sel);
 
 export function esc(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  // Single quotes too: every template here uses double-quoted attributes so it was safe, but one single-quoted attribute
+  // added later would have been an XSS hole.
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 /* SPOILER-BEGIN */
@@ -2043,20 +2045,26 @@ async function handleEnter() {
 
   const btn = $('btn-enter');
   setLoading(btn, true, 'Connecting…');
+  _perfStart();
   try {
     initSigningKey().catch(() => {});
     db = await getDb(code);
+    _perfMark('shard');
     let _dbName = window.getCurrentDbName?.(code) || 'miut-db0';
     _log('log', `[MIUT handleEnter] room=${code} resolved shard=${_dbName}`);
     const [_firstUid, _allowed] = await Promise.all([getUID(_dbName), rateLimitCheck]);
     if (!_allowed) { setLoading(btn, false); return; }
     let uid = _firstUid;
+    _perfMark('auth');
     _log('log', `[MIUT handleEnter] room=${code} shard=${_dbName} uid=${uid} — reading room doc`);
-    await window.__miutResolveRoom(db, code);
-    let _memberRead = db.collection('rooms').doc(code).collection('members').doc(uid).get().catch(() => null);
+    // Room doc + member doc in ONE round trip. (This used to first call __miutResolveRoom — a full extra read of the
+    // room doc whose result was discarded — and then read the same doc again: 2 round trips and 2 billed reads.)
     // A snapshot pre-read while the code was being typed (db-manager's prefetchRoom) saves a round trip; it is one-shot,
     // seconds-old at most, and everything below (blocked list, expiry, member state) still runs on it exactly as before.
-    let roomSnap = window.takePrefetchSnap?.(code) || await db.collection('rooms').doc(code).get();
+    const _rm = await _readRoomAndMember(code, db, uid, window.takePrefetchSnap?.(code));
+    let _memberRead = _rm.memberRead;
+    let roomSnap = _rm.roomSnap;
+    _perfMark('room+member');
     if (!roomSnap.exists) {
       _memberRead = null;
       _log('warn', `[MIUT handleEnter] room=${code} shard=${_dbName} uid=${uid} — room doc does not exist on this shard`);
@@ -2172,7 +2180,7 @@ async function handleEnter() {
       }
     }
   } catch (e) { showSmartError(e, 'enter'); }
-  finally { setLoading(btn, false); }
+  finally { setLoading(btn, false); _perfDone('enter'); }
 }
 
 async function buildMe(name, dbName) {
@@ -2715,8 +2723,9 @@ async function openMemberDetail(uid, m) {
     const verifyBox = $('md-key-verify'), qrImg = $('md-fingerprint-qr');
     if (verifyBox && qrImg) {
       if (fp) {
-        qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=120x120&color=091413&bgcolor=ffffff&data=${encodeURIComponent(fp)}`;
-        verifyBox.style.display = '';
+        // Generated on-device (window.MiutQR) — never sent to a third-party QR service.
+        const _qr = window.MiutQR?.dataUrl(fp, { fg: '#091413', bg: '#ffffff' });
+        if (_qr) { qrImg.src = _qr; verifyBox.style.display = ''; } else { verifyBox.style.display = 'none'; }
       } else {
         verifyBox.style.display = 'none';
       }
@@ -4251,6 +4260,42 @@ function _requestServerExpire(code, mode) {
 }
 
 /** Check if room has expired (autoDeleteAt < now) and show expired screen */
+/* ── Join speed helpers ─────────────────────────────────────────────────────
+ * _readRoomAndMember: the room doc and the caller's own member doc are independent, so they are fetched in ONE round
+ * trip instead of two. This is the pattern checkApprovalAndBoot (session resume) already used; handleEnter and
+ * joinFromInvite were still doing it serially. If the room turns out to be a legacy (plaintext-id) room the member path
+ * we guessed was wrong, so it is re-issued on the corrected path. `prefetched` = a snapshot read while the code was typed. */
+async function _readRoomAndMember(code, db, uid, prefetched) {
+  const legacyBefore = window.__miutIsLegacyRoom?.(code) === true;
+  const memberRef = () => db.collection('rooms').doc(code).collection('members').doc(uid);
+  let memberRead = memberRef().get().catch(() => null);
+  const roomSnap = prefetched || await db.collection('rooms').doc(code).get();
+  if (!legacyBefore && window.__miutIsLegacyRoom?.(code) === true) memberRead = memberRef().get().catch(() => null);
+  return { roomSnap, memberRead };
+}
+
+/* Join timeline — OFF by default, nothing is stored or sent anywhere. Open the app once with ?perf=1 (and ?perf=0 to turn it
+ * off) and every join ends with a toast listing how many ms each step took, so a slow step is visible on a phone with no
+ * dev tools. Also kept at window.__miutJoinPerf. */
+let _perfT0 = 0, _perfMarks = [];
+const _perfOn = () => { try { return localStorage.getItem('miut_perf') === '1'; } catch { return false; } };
+function _perfStart() { _perfT0 = performance.now(); _perfMarks = []; }
+function _perfMark(label) { _perfMarks.push([label, Math.round(performance.now() - _perfT0)]); }
+function _perfDone(kind) {
+  if (!_perfT0) return;
+  const total = Math.round(performance.now() - _perfT0);
+  window.__miutJoinPerf = { kind, total, marks: _perfMarks.slice() };
+  if (_perfOn()) {
+    let prev = 0;
+    toast(`${kind}: ${total} ms`, _perfMarks.map(([l, t]) => { const d = t - prev; prev = t; return `${l} +${d}`; }).join(' · '), 'ok');
+  }
+  _perfT0 = 0;
+}
+try {
+  const _q = new URLSearchParams(location.search).get('perf');
+  if (_q === '1') localStorage.setItem('miut_perf', '1'); else if (_q === '0') localStorage.removeItem('miut_perf');
+} catch {}
+
 async function _checkRoomExpiry(code, db, knownSnap) {
   try {
     const snap = knownSnap || await db.collection('rooms').doc(code).get();
@@ -7156,15 +7201,17 @@ async function shareRoomLink() {
 
 function _showSharePopup(url) {
   document.querySelectorAll('.share-popup').forEach(e => e.remove());
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&color=4ecdc4&bgcolor=091413&data=${encodeURIComponent(url)}`;
+  // Generated on-device. This used to be a request to api.qrserver.com, which handed the invite link and the user's IP to
+  // a third party every time the popup opened.
+  const qrUrl = window.MiutQR?.dataUrl(url, { fg: '#4ecdc4', bg: '#091413' }) || '';
   const pop   = document.createElement('div');
   pop.className = 'share-popup';
   pop.innerHTML = `
     <div class="share-popup-inner">
       <div class="share-popup-title">Share Room</div>
-      <img src="${qrUrl}" alt="QR code" width="140" height="140" loading="lazy" style="border-radius:10px;margin:10px auto;display:block"/>
+      ${qrUrl ? `<img src="${qrUrl}" alt="QR code" width="140" height="140" style="border-radius:10px;margin:10px auto;display:block"/>` : ''}
       <div class="share-popup-note">Scan QR or copy link below</div>
-      <div class="share-popup-url">${url.slice(0, 52)}…</div>
+      <div class="share-popup-url">${esc(url.slice(0, 52))}…</div>
       <button class="share-popup-copy btn-join" id="share-copy-btn">Copy Invite Link</button>
       <button class="share-popup-close icon-btn" id="share-close-btn" style="position:absolute;top:10px;right:10px">
         <svg viewBox="0 0 20 20" fill="none" width="16" height="16"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -7258,18 +7305,31 @@ async function joinFromInvite() {
     if (err) err.textContent = 'Room code contains invalid characters.';
     return;
   }
-  if (!(await checkRateLimit('enter'))) return;
+  // The edge rate-limit call used to be awaited BEFORE anything else (a full serial round trip). Start it now and let it
+  // overlap the shard lookup, exactly like handleEnter. A purely local refusal (token bucket empty) settles instantly,
+  // so it still stops the join before any lookup is made; the slower edge verdict is applied before any room access.
+  const _rl = checkRateLimit('enter');
+  _rl.catch(() => {});
+  const _setJoinBtn = (on) => { const b = $('invite-join-btn'); if (!b) return; b.disabled = on; const sp = b.querySelector('span'); if (sp) sp.textContent = on ? 'Joining…' : 'JOIN ROOM'; };
+  if ((await Promise.race([_rl, Promise.resolve(null)])) === false) return;
 
   const btn = $('invite-join-btn');
-  if (btn) { btn.disabled = true; const sp = btn.querySelector('span'); if (sp) sp.textContent = 'Joining…'; }
+  _setJoinBtn(true);
+  _perfStart();
 
   try {
     // Resolve the room's SHARD first, then authenticate against THAT
     // project — see ensureAuth's comment for why order matters here.
     db = await getDb(code);
+    _perfMark('shard');
     const _dbName = window.getCurrentDbName?.(code) || 'miut-db0';
-    const uid = await getUID(_dbName);
-    const roomSnap = window.takePrefetchSnap?.(code) || await db.collection('rooms').doc(code).get();
+    const [uid, _allowed] = await Promise.all([getUID(_dbName), _rl.catch(() => true)]);
+    if (!_allowed) { _setJoinBtn(false); return; }
+    _perfMark('auth');
+    // Room doc + the caller's member doc in one round trip (the member read used to wait for the room read).
+    const _rm = await _readRoomAndMember(code, db, uid, window.takePrefetchSnap?.(code));
+    const roomSnap = _rm.roomSnap;
+    _perfMark('room+member');
     if (!roomSnap.exists) {
       if (window.isRoomExpired?.(code)) {
         _ping('join_failed', 1, { why: 'expired' });
@@ -7314,7 +7374,7 @@ async function joinFromInvite() {
     { const _iv = roomSnap.data()?.inactivityTtlMs; _roomExpiryMs = _iv !== undefined ? _iv : 300000; }
     _healRoomSchema(code, roomSnap.data()).catch(() => {});
     _primeCrypto(code, _roomEpoch, _roomSalt);
-    const memberSnap = await db.collection('rooms').doc(code).collection('members').doc(uid).get();
+    const memberSnap = (await _rm.memberRead) || await db.collection('rooms').doc(code).collection('members').doc(uid).get();
     const prevData   = memberSnap.exists ? memberSnap.data() : null;
     const wasApproved = prevData?.approved === true;
 
@@ -7728,13 +7788,13 @@ function showConfirm(title, msg, confirmLabel = 'CONFIRM') {
     $('nx-confirm')?.remove();
     const ov = document.createElement('div');
     ov.id = 'nx-confirm';
-    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.85);backdrop-filter:blur(6px);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.92);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px';
     const box = document.createElement('div');
     // Was --surface2 / --teal-border — neither var exists in style.css, so this
     // card rendered fully transparent and invisible (e.g. the Leave Room dialog).
     // Real tokens: --surf2 (card surface) and --teal-b (teal-tinted border).
     box.className = 'ann-glass-pop';
-    box.style.cssText = 'background:var(--glass2);border:1px solid var(--teal-b);border-radius:14px;padding:28px 24px;max-width:320px;width:100%;display:flex;flex-direction:column;gap:18px;box-shadow:var(--sh-glass),0 16px 48px rgba(0,0,0,0.6);backdrop-filter:blur(32px) saturate(1.4);-webkit-backdrop-filter:blur(32px) saturate(1.4)';
+    box.style.cssText = 'background:var(--glass2);border:1px solid var(--teal-b);border-radius:14px;padding:28px 24px;max-width:320px;width:100%;display:flex;flex-direction:column;gap:18px;box-shadow:var(--sh-glass),0 16px 48px rgba(0,0,0,0.6)';
     const h = document.createElement('div'); h.style.cssText = 'font-family:var(--fui);font-size:.9rem;font-weight:700;color:#fff;letter-spacing:1px'; h.textContent = title;
     const m = document.createElement('div'); m.style.cssText = 'font-size:.75rem;color:var(--text2);line-height:1.7;font-family:var(--fmono)'; m.textContent = msg;
     const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end';

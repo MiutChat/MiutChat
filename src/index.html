@@ -2,10 +2,11 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="X-Content-Type-Options" content="nosniff" />
-  <!-- X-Frame-Options is enforced via the _headers HTTP header (meta has no effect) -->
-  <meta http-equiv="Referrer-Policy" content="no-referrer" />
-  <meta http-equiv="Permissions-Policy" content="camera=(), microphone=(), geolocation=(), payment=(), usb=()" />
+  <script src="domain-lock.min.js"></script>
+  <!-- Security headers (X-Frame-Options, nosniff, Permissions-Policy, CSP, HSTS …) are real HTTP headers in public/_headers:
+       browsers ignore http-equiv versions of them. (An old http-equiv Permissions-Policy here denied camera/microphone/
+       geolocation, which would have broken voice messages and live location had it ever been honoured.) -->
+  <meta name="referrer" content="no-referrer" />
   <link rel="dns-prefetch" href="https://www.gstatic.com" />
   <link rel="dns-prefetch" href="https://firestore.googleapis.com" />
   <link rel="dns-prefetch" href="https://identitytoolkit.googleapis.com" />
@@ -1082,6 +1083,7 @@
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-check-compat.js"></script>
+<script src="qr.min.js" defer></script>
 <script src="db-manager.min.js" defer></script>
 <script src="security.min.js" defer></script>
 <script src="crypto-engine.min.js" defer></script>

@@ -501,7 +501,9 @@ async function loadMiddleware() {
 }
 
 const mwCtx = (env, ip = '198.51.100.30') => ({
-  request: new Request('https://x.test/api/analytics', { method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: '{}' }),
+  // Shaped like a real request from the app: the origin guard (functions/_lib/origin-guard.js) refuses anonymous writes
+  // that carry neither an allowed Origin nor credentials, and these tests are about the rate limiter, not that policy.
+  request: new Request('https://miutchat.pages.dev/api/analytics', { method: 'POST', headers: { 'CF-Connecting-IP': ip, 'Origin': 'https://miutchat.pages.dev', 'Sec-Fetch-Site': 'same-origin' }, body: '{}' }),
   env,
   next: async () => new Response('reached-handler', { status: 200 })
 });

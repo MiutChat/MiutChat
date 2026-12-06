@@ -12,6 +12,7 @@
 const BYPASS_PATHS    = ['/maintenance.html','/404.html','/manifest.json','/robots.txt','/sitemap.xml','/security.txt'];
 import { flushSoon } from './_lib/usage-store.js';
 import { ipToken } from './_lib/ip-token.js';
+import { originGuard } from './_lib/origin-guard.js';
 
 const BYPASS_PREFIXES = ['/api/','/icons/'];
 const BYPASS_EXT      = /\.(png|ico|svg|jpg|jpeg|webp|webmanifest|txt|xml|gz|br|woff2?|css|js|map)$/i;
@@ -200,6 +201,10 @@ async function handle(ctx) {
   const path = url.pathname;
 
   if (path.startsWith('/api/')) {
+    // Only the real MiutChat site may call the API. Checked FIRST so a foreign page costs no rate-limiter/DO work and
+    // can never trigger an endpoint's side effects (see _lib/origin-guard.js; MIUT_ORIGIN_MODE=report|off is the safety valve).
+    const forbidden = originGuard(request, env);
+    if (forbidden) return forbidden;
     let limited = null;
     try { limited = await apiRateLimit(request, path, env); } catch (e) { _warnLimiter(e); }
     if (limited) return limited;
@@ -289,11 +294,24 @@ async function handle(ctx) {
   return next();
 }
 
-export async function onRequest(ctx) {
-  const res = await handle(ctx);
+// Pages `_headers` rules apply to STATIC files only, never to Functions responses, so API responses get theirs here.
+function withApiHeaders(res) {
   try {
-    if (new URL(ctx.request.url).pathname.startsWith('/api/') && typeof ctx.waitUntil === 'function') {
-      flushSoon(ctx.env, p => ctx.waitUntil(p));
+    if (!res || res.status === 101) return res;
+    const h = new Headers(res.headers);
+    if (!h.has('X-Content-Type-Options')) h.set('X-Content-Type-Options', 'nosniff');
+    h.set('Cross-Origin-Resource-Policy', 'same-origin');   // other sites cannot load our API responses as subresources
+    h.set('Referrer-Policy', 'no-referrer');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  } catch { return res; }
+}
+
+export async function onRequest(ctx) {
+  let res = await handle(ctx);
+  try {
+    if (new URL(ctx.request.url).pathname.startsWith('/api/')) {
+      res = withApiHeaders(res);
+      if (typeof ctx.waitUntil === 'function') flushSoon(ctx.env, p => ctx.waitUntil(p));
     }
   } catch {}
   return res;

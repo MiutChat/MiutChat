@@ -245,7 +245,7 @@ function _spInjectStyles() {
   const s = document.createElement('style');
   s.id = '__sp_styles';
   s.textContent = `
-    .${_SP_BLUR_CLASS} { filter: blur(18px) !important; pointer-events: none !important; transition: filter .25s; user-select: none !important; }
+    .${_SP_BLUR_CLASS} { opacity: 0 !important; pointer-events: none !important; transition: opacity .25s; user-select: none !important; }
     #${_SP_WATERMARK_ID} {
       position: fixed; inset: 0; z-index: 99998;
       pointer-events: none; user-select: none;
@@ -275,9 +275,7 @@ function _spInjectStyles() {
     }
     #${_SP_BLUR_ID} {
       position: fixed; inset: 0; z-index: 99997;
-      backdrop-filter: blur(14px) brightness(0.5);
-      -webkit-backdrop-filter: blur(14px) brightness(0.5);
-      background: rgba(5,13,12,0.72);
+      background: rgba(5,13,12,0.97);
       display: none;
       align-items: center; justify-content: center;
     }

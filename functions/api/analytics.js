@@ -30,10 +30,13 @@
 
 'use strict';
 
-import { CLIENT_EVENTS, recordEvents, readStats, migrateKv, registryAdmin } from '../_lib/analytics-store.js';
+import { CLIENT_EVENTS, recordEvents, readStats, migrateKv, registryAdmin, diagnose } from '../_lib/analytics-store.js';
 import { migrateFeedback } from '../_lib/feedback-migrate.js';
 
-const CORS = { 'Access-Control-Allow-Origin': '*' };
+// Deliberately EMPTY. This used to be `Access-Control-Allow-Origin: *`, which let any website's JavaScript call this
+// endpoint and read the reply. The app only ever calls it same-origin (and the admin/cron callers aren't browsers), so no
+// CORS is needed — and _lib/origin-guard.js now refuses cross-origin requests before they get here.
+const CORS = {};
 const JSON_HDR = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...CORS };
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: JSON_HDR });
 
@@ -108,6 +111,18 @@ export async function onRequest(ctx) {
   }
 
   if (request.method === 'POST') {
+    // ── POST ?action=diagnose — admin-only self-test (see diagnose() in analytics-store.js) ───
+    // curl -X POST ".../api/analytics?action=diagnose" -H "Authorization: Bearer $ADMIN_ACCESS"
+    if (url.searchParams.get('action') === 'diagnose') {
+      if (!authorized(request, env)) return json({ error: 'Unauthorized' }, 401);
+      try {
+        const r = await diagnose(env);
+        return json(r, r.ok ? 200 : 502);
+      } catch (e) {
+        return json({ ok: false, step: 'unexpected', detail: String(e && e.message || e) }, 502);
+      }
+    }
+
     // ── POST ?action=migrate — one-off KV → Firestore import (admin only) ───
     if (url.searchParams.get('action') === 'migrate') {
       if (!authorized(request, env)) return json({ error: 'Unauthorized' }, 401);

@@ -1,0 +1,20 @@
+# Cloudflare Pages response headers for the STATIC site (index.html, scripts, styles, icons).
+# NOTE: Pages applies this file to static assets only — never to Functions responses. API responses get theirs in
+# functions/_middleware.js (withApiHeaders). Line limit: 2000 chars per header.
+#
+# Two layers, on purpose:
+#  1. ENFORCED  — headers that cannot break the app (clickjacking, sniffing, referrer, framing/base/form/object CSP, HSTS …).
+#  2. REPORT-ONLY — the full script/connect/img CSP. It blocks nothing; violations are POSTed to /api/csp-report so the
+#     policy can be checked against real traffic first. When the reports are clean for a few days, rename the header
+#     `Content-Security-Policy-Report-Only` → `Content-Security-Policy` (keep this line's value) to enforce it.
+
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Strict-Transport-Security: max-age=63072000; includeSubDomains
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Permissions-Policy: camera=(self), microphone=(self), geolocation=(self), fullscreen=(self), clipboard-write=(self), payment=(), usb=(), serial=(), bluetooth=(), midi=(), accelerometer=(), gyroscope=(), magnetometer=(), interest-cohort=()
+  Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'; upgrade-insecure-requests
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' https://www.gstatic.com https://www.google.com/recaptcha/; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://storegit.pages.dev; media-src 'self' blob: data:; connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseappcheck.googleapis.com https://www.google.com/recaptcha/ https://storegit.pages.dev; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; worker-src 'self' blob:; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'; report-uri /api/csp-report

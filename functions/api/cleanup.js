@@ -59,7 +59,10 @@ import { discoverAdminShards, runAdminCleanup } from '../_lib/firebase-admin.js'
 import { recordEvents } from '../_lib/analytics-store.js';
 import { flushLedger } from '../_lib/usage-store.js';
 
-const CORS = { 'Access-Control-Allow-Origin': '*' };
+// Deliberately EMPTY. This used to be `Access-Control-Allow-Origin: *`, which let any website's JavaScript call this
+// endpoint and read the reply. The app only ever calls it same-origin (and the admin/cron callers aren't browsers), so no
+// CORS is needed — and _lib/origin-guard.js now refuses cross-origin requests before they get here.
+const CORS = {};
 
 function discoverShards(env) {
   const shards = [{

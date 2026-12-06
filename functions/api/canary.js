@@ -32,7 +32,12 @@ export async function onRequest(context) {
   const now     = Date.now();
 
   const dest = request.headers.get('Sec-Fetch-Dest') || '';
-  const forcedBySomeOtherPage = ['image', 'script', 'style', 'iframe', 'object', 'embed', 'video', 'audio', 'font', 'track'].includes(dest);
+  // Sec-Fetch-Dest only covers subresource loads. A page can also fetch() or navigate here (dest 'empty'/'document'), so a
+  // cross-site/same-site request is treated as forced as well — otherwise any website could lock its visitors out of the
+  // app for hours (rate-limit.js honours this ban list). Scanners are not browsers and send neither header.
+  const site = request.headers.get('Sec-Fetch-Site') || '';
+  const forcedBySomeOtherPage = ['image', 'script', 'style', 'iframe', 'object', 'embed', 'video', 'audio', 'font', 'track'].includes(dest)
+    || site === 'cross-site' || site === 'same-site';
 
   const entry = { ip, path, ua, country, dest, ts: new Date(now).toISOString() };
   console.log('[CANARY-TRAP]', JSON.stringify(entry));

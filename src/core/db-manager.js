@@ -186,37 +186,37 @@ window.__miutIsLegacyRoom = code => _legacyRooms.has(String(code));
  * ═══════════════════════════════════════════════════════════════
  */
 
-/* ── App Check configuration ──────────────────────────────────
- * Firebase App Check prevents unauthorized clients from accessing
- * your Firestore database.
+/* ── Firebase App Check — OPT-IN, OFF by default ──────────────
+ * MiutChat does not need App Check to work. With nothing configured this file never activates it: no provider is loaded,
+ * no token is requested, nothing extra is sent. Turn it on later with NO code change by setting the Cloudflare Pages
+ * variables APPCHECK_SITE_KEY (and optionally APPCHECK_PROVIDER = "enterprise" | "v3") — /api/config then passes them
+ * here as window.__MIUT_APPCHECK__. See functions/_lib/appcheck-config.js and docs/SECURITY-AUDIT.md for the steps.
  *
- * HOW TO GET YOUR SITE KEY:
- *   1. Go to https://www.google.com/recaptcha/admin
- *   2. Register your domain (e.g. miutchat.pages.dev) as reCAPTCHA v3
- *   3. Copy the "Site key" and paste it below
- *   4. Back in Firebase Console → App Check → Register your web app
- *      → choose reCAPTCHA v3 → paste the same site key
+ * Provider default is "enterprise" (Google Cloud Fraud Defense, formerly reCAPTCHA Enterprise); "v3" is reCAPTCHA Classic,
+ * which Google has deprecated.
  *
- * Leave RECAPTCHA_SITE_KEY as an empty string only if you have
- * completely disabled App Check in the Firebase Console.
- * ─────────────────────────────────────────────────────────── */
-const RECAPTCHA_SITE_KEY = '6LcduZosAAAAAHhBdWag1xYW3myZ_XOA4an3IpmV'; // ← replace this
-
-/* ── Initialise Firebase App Check (runs once, before any db use) */
-(function _initAppCheck() {
+ * Every shard is its own NAMED Firebase app (initializeApp(config, name)); there is no default app, so App Check must be
+ * activated on each app right after it is created (see _initDb), before Firestore or Auth is used. (An earlier version
+ * called firebase.appCheck() with no argument at load, which needs a default app, threw, and was silently swallowed —
+ * so it was never really active.) Safe while Enforce is off in the console: tokens are simply unused. */
+const _appCheckDone = new Set();
+function _activateAppCheck(app) {
   try {
-    if (typeof firebase === 'undefined' || !RECAPTCHA_SITE_KEY) return;
-    const appCheckInstance = firebase.appCheck();
-    appCheckInstance.activate(
-      new firebase.appCheck.ReCaptchaV3Provider(RECAPTCHA_SITE_KEY),
-      /* isTokenAutoRefreshEnabled */ true
-    );
+    const ac = window.__MIUT_APPCHECK__;
+    if (!ac || !ac.siteKey) return;                                              // OFF unless explicitly configured
+    if (typeof firebase === 'undefined' || typeof firebase.appCheck !== 'function') return;
+    if (_appCheckDone.has(app.name)) return;
+    _appCheckDone.add(app.name);
+    const Provider = ac.provider === 'v3' ? firebase.appCheck.ReCaptchaV3Provider : firebase.appCheck.ReCaptchaEnterpriseProvider;
+    if (typeof Provider !== 'function') return;                                  // SDK build without that provider → stay off
+    // Local development has no registered domain: use Firebase's debug-token mode there only (never on the real host).
+    const h = location.hostname;
+    if (h === 'localhost' || h === '127.0.0.1') self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+    firebase.appCheck(app).activate(new Provider(ac.siteKey), /* isTokenAutoRefreshEnabled */ true);
   } catch (e) {
-    _sysConsole?.warn?.('[Miut] App Check init skipped:', e.message);
+    _sysConsole?.warn?.('[Miut] App Check init skipped for ' + (app && app.name) + ':', e && e.message);
   }
-})();
-
-
+}
 
 const _DB_CONFIGS = window.__MIUT_DB_CONFIGS__ || []
 
@@ -254,6 +254,10 @@ async function _loadConfig() {
       if (!res.ok) throw new Error('Config fetch HTTP ' + res.status);
       const data = await res.json();
       if (data.announce && typeof data.announce === 'object') window.__MIUT_ANNOUNCE__ = data.announce; // image hosts + StoreGit base for announcements
+      // App Check is OPT-IN: the server only sends this when APPCHECK_SITE_KEY is set (see functions/_lib/appcheck-config.js).
+      if (data.appCheck && typeof data.appCheck.siteKey === 'string' && data.appCheck.siteKey.length >= 20) {
+        window.__MIUT_APPCHECK__ = { siteKey: data.appCheck.siteKey, provider: data.appCheck.provider === 'v3' ? 'v3' : 'enterprise' };
+      }
       if (Array.isArray(data.databases) && data.databases.length) {
         const active = data.databases.filter(d =>
           d.active && d.config?.apiKey && d.config.apiKey.length > 10
@@ -829,6 +833,7 @@ function _initDb(cfg) {
     try { app = firebase.initializeApp(cfg.config, cfg.name); }
     catch (e2) { throw new Error(`Firebase initializeApp failed for "${cfg.name}": ${e2.message}`); }
   }
+  _activateAppCheck(app);
   try { _usageMeter.install(firebase); } catch {}
   const fs = firebase.firestore(app);
   try { _usageMeter.attach(fs); } catch {}

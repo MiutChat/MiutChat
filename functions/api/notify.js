@@ -61,8 +61,11 @@
 
 import { ledgerAdd } from '../_lib/usage-ledger.js';
 import { getAccessTokenCached } from '../_lib/firebase-admin.js';
+import { isAllowedPushEndpoint } from '../_lib/push-endpoint.js';
 
-const CORS = { 'Access-Control-Allow-Origin': '*' };
+// Deliberately EMPTY (was `Access-Control-Allow-Origin: *`): the app only calls this same-origin, and _lib/origin-guard.js
+// refuses cross-origin requests before they get here.
+const CORS = {};
 
 // ── base64url helpers ───────────────────────────────────────────────────
 function b64urlToBytes(s) {
@@ -223,6 +226,8 @@ async function encryptPayload(receiverPubB64url, authSecretB64url, plaintextByte
 async function sendWebPush(subscription, vapidPrivateKey, vapidPublicKeyB64url, payloadObj) {
   const { endpoint, keys } = subscription || {};
   if (!endpoint || !keys?.p256dh || !keys?.auth) return { ok: false, reason: 'bad-subscription' };
+  // The endpoint is written by the member themself — only ever POST to a real browser push service (SSRF guard).
+  if (!isAllowedPushEndpoint(endpoint)) return { ok: false, reason: 'endpoint-not-allowed' };
 
   const plaintext = new TextEncoder().encode(JSON.stringify(payloadObj));
   const body = await encryptPayload(keys.p256dh, keys.auth, plaintext);
@@ -254,7 +259,7 @@ function readMember(d) {
   for (const k of Object.keys(d.fields || {})) fields[k] = fsValueToJs(d.fields[k]);
   const uid = (d.name || '').split('/').pop();
   const eligible = fields.approved !== false && !fields.blocked && !fields.declined;
-  const sub = fields.pushSubscription && fields.pushSubscription.endpoint ? fields.pushSubscription : null;
+  const sub = fields.pushSubscription && isAllowedPushEndpoint(fields.pushSubscription.endpoint) ? fields.pushSubscription : null;
   return { uid, eligible, admin: fields.role === 'admin', sub };
 }
 

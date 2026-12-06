@@ -3,7 +3,10 @@
 import { sanitizeReport, recordUsage, readUsage, claimRid, releaseRid, MAX_BODY } from '../_lib/usage-store.js';
 import { discoverShards } from './shard-registry.js';
 
-const CORS = { 'Access-Control-Allow-Origin': '*' };
+// Deliberately EMPTY. This used to be `Access-Control-Allow-Origin: *`, which let any website's JavaScript call this
+// endpoint and read the reply. The app only ever calls it same-origin (and the admin/cron callers aren't browsers), so no
+// CORS is needed — and _lib/origin-guard.js now refuses cross-origin requests before they get here.
+const CORS = {};
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
   status,
   headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...CORS },
