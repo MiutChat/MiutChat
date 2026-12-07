@@ -11,17 +11,22 @@ const fn = name => {
   return app.slice(start, app.indexOf('\n}\n', start) + 3);
 };
 
-test('the member listener derives everything from live members, never the raw snapshot size', () => {
+test('the member listener counts live members but renders the full roster (offline included)', () => {
   const body = fn('async function _applyPresence');
+  // The online/offline-countdown math still derives from the live-only subset…
   assert.ok(body.includes('_liveDocs(snap, state.me?.id, Date.now())'));
-  assert.ok(body.includes('_lastMembersSnap = liveSnap;'));
-  assert.ok(body.includes('renderMembers(liveSnap);'));
   assert.ok(!/snap\.size/.test(body));
+  // …but what gets rendered (and stored for the manage-UI refresh) is the
+  // full raw roster, so renderMembers() can actually show offline members
+  // and their last-seen, instead of never receiving them at all.
+  assert.ok(body.includes('_lastMembersSnap = snap;'));
+  assert.ok(body.includes('renderMembers(snap);'));
+  assert.ok(!body.includes('renderMembers(liveSnap);'));
 });
 
 test('the periodic refresh updates the display but never starts an empty-room countdown', () => {
   const body = fn('async function _applyPresence');
-  const afterRender = body.slice(body.indexOf('renderMembers(liveSnap);'));
+  const afterRender = body.slice(body.indexOf('renderMembers(snap);'));
   assert.ok(/if \(fromTimer\) return;[\s\S]*_handleRoomBecameEmpty/.test(afterRender));
   assert.ok(body.includes('} else if (!changed) {'));
 });
@@ -43,6 +48,11 @@ test('a failed or slow presence read when leaving falls back to the live count',
 
 test('the purger election only considers live members', () => {
   const purger = fn('function _isPurger');
-  assert.ok(purger.includes('_lastMembersSnap.docs.forEach'));
-  assert.ok(app.includes('_lastMembersSnap = liveSnap;'));
+  // _lastMembersSnap is now the full roster (see the renderMembers test
+  // above), so the purger election reads _rawMembersSnap instead and does
+  // its own liveness check per-member, rather than trusting the snapshot
+  // it's handed to already be live-only.
+  assert.ok(purger.includes('_rawMembersSnap.docs.forEach'));
+  assert.ok(purger.includes('_isLiveMember(d.data(), d.id, me, now)'));
+  assert.ok(!purger.includes('_lastMembersSnap.docs'));
 });

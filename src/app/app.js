@@ -3006,10 +3006,19 @@ const _purgeTimers = new Map();
 
 function _isPurger() {
   const me = state.me?.id;
-  if (!me || !_lastMembersSnap) return true;
+  if (!me || !_rawMembersSnap) return true;
   let min = null;
-  _lastMembersSnap.docs.forEach(d => {
-    if (d.data()?.online && (min === null || d.id < min)) min = d.id;
+  const now = Date.now();
+  // Live-ness (online flag AND a recent-enough lastSeen — see _isLiveMember),
+  // not just the raw `online` flag: a member whose tab died without ever
+  // writing `online:false` (the whole reason CONFIG.PRESENCE_STALE_MS
+  // exists) would otherwise look like a valid, perpetually-elected purger
+  // that never actually purges anything. Reads _rawMembersSnap (the full
+  // roster, always kept current — see _applyPresence) rather than
+  // _lastMembersSnap, which now holds the full roster for a different
+  // reason (see the comment above renderMembers' call site).
+  _rawMembersSnap.docs.forEach(d => {
+    if (_isLiveMember(d.data(), d.id, me, now) && (min === null || d.id < min)) min = d.id;
   });
   return min === null || min === me;
 }
@@ -3679,7 +3688,6 @@ async function _applyPresence(code, snap, fromTimer) {
   _rawMembersSnap = snap;
   const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
   const _realOnlineCount = _liveNow.length;
-  const liveSnap = _liveSnap(snap, _liveNow);
   const changed = _onlineCount !== _realOnlineCount;
   _onlineCount = _realOnlineCount;
 
@@ -3721,8 +3729,14 @@ async function _applyPresence(code, snap, fromTimer) {
   }
 
   updateOnlineUI();
-  _lastMembersSnap = liveSnap;
-  renderMembers(liveSnap);
+  // The FULL roster (online and offline both) — not the online-only subset
+  // this used to hold — so renderMembers() actually gets a chance to show
+  // offline members at all (it already computes each member's own
+  // online/offline status itself via _isTrulyOnline; it was never the one
+  // that needed a pre-filtered list). _isPurger() no longer reads this
+  // variable (see its own comment) specifically so that change is safe here.
+  _lastMembersSnap = snap;
+  renderMembers(snap);
 
   if (fromTimer) return;
 

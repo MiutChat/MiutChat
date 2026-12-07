@@ -276,7 +276,13 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .mi-reader-time{font-family:var(--fmono);font-size:.62rem;color:var(--text2);flex-shrink:0;white-space:nowrap}
 .mi-empty{font-family:var(--fmono);font-size:.68rem;color:var(--text3);padding:14px;text-align:center;border:1px dashed var(--border);border-radius:var(--r2)}
 .mi-loading{display:flex;align-items:center;justify-content:center;padding:18px}
-@media (max-width:380px){.mi-reader-time{display:none}}
+/* .mi-reader-time used to be hidden below 380px width to avoid crowding —
+   but on a typical ~360-375px Android phone (most phones, in portrait) that
+   meant the timestamp some people explicitly want (message-info "read by",
+   and the Audit Log) was invisible outright, not just tight. .mi-reader-name
+   already truncates with an ellipsis (flex:1 + overflow:hidden above) and
+   .mi-reader-time has flex-shrink:0, so the two already share the row
+   correctly on any real phone width — the name just gives way first. */
 .md-action-btn:hover{background:var(--teal-dim)}
 .md-action-btn.danger{border-color:rgba(255,95,95,.4);color:var(--danger)}
 .md-action-btn.danger:hover{background:rgba(255,95,95,.12)}
