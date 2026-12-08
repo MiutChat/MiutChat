@@ -1,0 +1,15 @@
+# Honeypot for automated scanners. These paths are requested ONLY by vulnerability scanners — nothing in MiutChat uses
+# them. /api/canary logs the visitor's pseudonymous token and bans it for 6 hours from creating/entering rooms (and
+# returns a harmless fake 200 to waste the scanner's time). A browser reaching it from another website is never banned.
+# Cloudflare Pages: `source destination status`, max 100 static rules; a `*` may only appear at the end of a path.
+/.env           /api/canary  302
+/.env*          /api/canary  302
+/.git/*         /api/canary  302
+/wp-login.php   /api/canary  302
+/wp-admin       /api/canary  302
+/wp-admin/*     /api/canary  302
+/xmlrpc.php     /api/canary  302
+/phpmyadmin     /api/canary  302
+/phpmyadmin/*   /api/canary  302
+/phpinfo.php    /api/canary  302
+/server-status  /api/canary  302

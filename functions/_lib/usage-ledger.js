@@ -5,12 +5,6 @@ const cells = new Map();
 
 export const pacificDay = (t = Date.now()) => PT.format(t);
 
-export function shiftDay(day, delta) {
-  const d = new Date(day + 'T12:00:00Z');
-  d.setUTCDate(d.getUTCDate() + delta);
-  return d.toISOString().slice(0, 10);
-}
-
 export function ledgerAdd(shard, cat, r = 0, w = 0, d = 0, x = 0) {
   if (!(r || w || d || x)) return;
   const key = `${pacificDay()}|${shard}|${cat}`;

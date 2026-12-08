@@ -56,12 +56,18 @@ export async function onRequest(context) {
   const rec = await readJson(kv, key, { u: [], i: [] });
   const uh = await short('u|' + from);
   const ih = await ipToken(request, env);
-  if (!rec.u.includes(uh) && rec.u.length < MAX_ENTRIES) rec.u.push(uh);
-  if (!rec.i.includes(ih) && rec.i.length < MAX_ENTRIES) rec.i.push(ih);
+  // `from` is just a string the caller chooses, so it cannot be trusted as an identity on its own: with one IP and two
+  // invented `from` values a single person could reach the old sensitive-category threshold (2 users, 1 IP) and hide
+  // anyone's message. An IP that has already voted therefore adds NO new reporter — reporters can never outnumber IPs, so
+  // the threshold below genuinely needs that many different networks. (Shared Wi-Fi counts as one vote — a deliberate trade.)
+  if (!rec.i.includes(ih)) {
+    if (rec.i.length < MAX_ENTRIES) rec.i.push(ih);
+    if (!rec.u.includes(uh) && rec.u.length < MAX_ENTRIES) rec.u.push(uh);
+  }
   if (SENSITIVE.has(category)) rec.s = true;
 
   const needUsers = rec.s ? 2 : 3;
-  const needIps = rec.s ? 1 : 2;
+  const needIps = 2;
   const hidden = rec.u.length >= needUsers && rec.i.length >= needIps;
 
   await kv.put(key, JSON.stringify(rec), { expirationTtl: TTL_SEC });

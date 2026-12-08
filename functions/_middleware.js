@@ -104,7 +104,6 @@ const MAINTENANCE_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="UT
 const API_LIMITS = [
   { p: '/api/shard-registry', m: '*',    name: 'registry',    burst: 40, perMin: 90 },
   { p: '/api/rate-limit',     m: '*',    name: 'rate-limit',  burst: 40, perMin: 90 },
-  { p: '/api/validate-room',  m: '*',    name: 'validate',    burst: 20, perMin: 40 },
   { p: '/api/analytics',      m: 'POST', name: 'analytics-w', burst: 10, perMin: 20 },   // writes KV
   { p: '/api/analytics',      m: '*',    name: 'analytics-r', burst: 5,  perMin: 10 },   // admin read (Bearer secret)
   { p: '/api/flag',           m: 'POST', name: 'flag-w',      burst: 10, perMin: 20 },
@@ -115,10 +114,10 @@ const API_LIMITS = [
   { p: '/api/cleanup',        m: '*',    name: 'cleanup',     burst: 45, perMin: 60 },   // admin (Bearer secret). The GitHub Action calls it up to 40x back-to-back per run, so this must stay above that.
   { p: '/api/expire-room',    m: '*',    name: 'expire-room', burst: 5,  perMin: 10 },   // public; each call costs service-account reads
   { p: '/api/canary',         m: '*',    name: 'canary',      burst: 3,  perMin: 6  },   // writes KV (ban list)
-  { p: '/api/presence-offline', m: '*',  name: 'presence-off', burst: 20, perMin: 40 }, // fires on tab close (sendBeacon) — one per member per session is normal, a burst covers reconnect/retry churn
   { p: '/api/csp-report',     m: '*',    name: 'csp',         burst: 10, perMin: 20 },
   { p: '/api/config',         m: '*',    name: 'config',      burst: 30, perMin: 60 },
   { p: '/api/health',         m: '*',    name: 'health',      burst: 20, perMin: 60 },
+  { p: '/access',             m: '*',    name: 'admin-access', burst: 5, perMin: 6  },   // admin-secret endpoint: slows guessing
 ];
 const API_DEFAULT_LIMIT = { name: 'api-default', burst: 30, perMin: 60 };   // any /api/* route not listed above
 const _apiBuckets = new Map();                                              // LRU: insertion order == recency
@@ -217,6 +216,8 @@ async function handle(ctx) {
   // Works even during maintenance
   // ══════════════════════════════════════════════════════════
   if (path === '/access') {
+    // This route runs before the /api/* limiter above, so without its own limit the admin secret could be guessed freely.
+    try { const tooMany = await apiRateLimit(request, '/access', env); if (tooMany) return tooMany; } catch (e) { _warnLimiter(e); }
     const key    = url.searchParams.get('key') || '';
     const secret = env?.ADMIN_ACCESS || '';
 

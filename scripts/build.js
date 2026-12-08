@@ -169,7 +169,6 @@ const JS_JOBS = [
   ['crypto-bridge.js',       'crypto-bridge.min.js',       'es2020'],
   ['placeholder-rotator.js', 'placeholder-rotator.min.js', 'es2017'],
   ['security.js',            'security.min.js',            'es2020'],
-  ['screen-guard.js',        'screen-guard.min.js',        'es2020'],
   ['screen-transition.js',   'screen-transition.min.js',   'es2020'],
   ['self-heal.js',           'self-heal.min.js',           'es2020'],
   ['qr.js',                  'qr.min.js',                  'es2020'],
@@ -300,7 +299,6 @@ const CF_JOBS = [
   'functions/api/csp-report.js',
   'functions/api/health.js',
   'functions/api/canary.js',
-  'functions/api/validate-room.js',
   'functions/api/notify.js',
 ];
 for (const f of CF_JOBS) {
@@ -339,8 +337,7 @@ html = html
   .replace(/src="placeholder-rotator\.js"/g, 'src="placeholder-rotator.min.js"')
   .replace(/src="crypto-engine\.js"/g,       'src="crypto-engine.min.js"')
   .replace(/src="crypto-bridge\.js"/g,       'src="crypto-bridge.min.js"')
-  .replace(/src="security\.js"/g,            'src="security.min.js"')
-  .replace(/src="screen-guard\.js"/g,        'src="screen-guard.min.js"');
+  .replace(/src="security\.js"/g,            'src="security.min.js"');
 
 if (isProd) {
   for (const [f, h] of Object.entries(sri)) {

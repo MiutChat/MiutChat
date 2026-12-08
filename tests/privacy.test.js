@@ -140,11 +140,14 @@ test('automatic flags hide a message only after enough distinct apps flag it, wi
   const base = { roomId: 'rRoomHash12345', docId: 'doc123456', category: 'hate' };
   const call = (ip, from, extra = {}) => mod.onRequest({ request: post(ip, { ...base, from, ...extra }), env }).then(r => r.json());
 
+  // Reporters can never outnumber IPs (an IP that already voted adds nothing, however many identities it invents), so the
+  // 3-reporter threshold for ordinary categories needs 3 genuinely different networks.
   assert.strictEqual((await call('198.51.100.1', 'zzflagger-alpha')).hidden, false);
   assert.strictEqual((await call('198.51.100.1', 'zzflagger-alpha')).hidden, false);
   assert.strictEqual((await call('198.51.100.1', 'zzflagger-bravo')).hidden, false);
   assert.strictEqual((await call('198.51.100.1', 'zzflagger-charlie')).hidden, false);
-  const final = await call('198.51.100.2', 'zzflagger-delta');
+  assert.strictEqual((await call('198.51.100.2', 'zzflagger-delta')).hidden, false, 'two networks are still not enough');
+  const final = await call('198.51.100.3', 'zzflagger-echo');
   assert.strictEqual(final.hidden, true);
 
   const listRes = await mod.onRequest({ request: new Request('https://x.test/api/flag?room=rRoomHash12345'), env });
@@ -155,9 +158,13 @@ test('automatic flags hide a message only after enough distinct apps flag it, wi
   assert.ok(!/zzflagger/.test(stored));
 
   const sens = { ...base, docId: 'doc999999', category: 'child-safety' };
+  // Sensitive categories need only 2 reporters — but they must be on 2 DIFFERENT networks. One person with one IP and two
+  // invented identities used to be enough to hide anyone's message.
   const r1 = await mod.onRequest({ request: post('198.51.100.9', { ...sens, from: 'a' }), env }).then(r => r.json());
-  const r2 = await mod.onRequest({ request: post('198.51.100.9', { ...sens, from: 'b' }), env }).then(r => r.json());
+  const rSame = await mod.onRequest({ request: post('198.51.100.9', { ...sens, from: 'b' }), env }).then(r => r.json());
+  const r2 = await mod.onRequest({ request: post('198.51.100.10', { ...sens, from: 'c' }), env }).then(r => r.json());
   assert.strictEqual(r1.hidden, false);
+  assert.strictEqual(rSame.hidden, false, 'a second identity from the same IP must not count');
   assert.strictEqual(r2.hidden, true);
 
   const bad = await mod.onRequest({ request: post('198.51.100.9', { ...base, category: 'fraud', from: 'a' }), env });

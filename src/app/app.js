@@ -253,11 +253,7 @@ let _sigPrivKey    = null;
 let _pubKeyB64     = null;
 
 // ─── Advanced security & feature state ───────────────────────────────────────
-let _seenDocIds        = new Set();   // canary: detect Firestore injection replay
 let _integrityViolations = 0;         // count of failed signature verifications
-let _sessionHmacKey    = null;        // per-session HMAC key for local integrity
-let _sessionToken      = null;        // HMAC over the last known-good {id,role,joinedAt}
-let _lastEpochRotate   = 0;           // timestamp of last epoch rotation
 let _readReceiptTimer  = null;        // debounce handle for bulk read-receipt writes
 let _pendingReadAcks   = new Set();   // docIds queued to be marked as read
 let _expiryTimer       = null;        // setInterval handle for message expiry sweep
@@ -2280,12 +2276,7 @@ function bootApp() {
   // Set solo hint code
   const sc = $('solo-code'); if (sc) sc.textContent = state.roomCode;
 
-  // Advanced security init. _resignSession() mints a fresh integrity token
-  // against state.me as it stands right now (role/approval already
-  // finalized above) — this is the one point every boot/rejoin/approval
-  // path funnels through, so it alone covers all of those without needing
-  // a separate call at each one.
-  _initSessionHmac().then(() => _resignSession()).catch(() => {});
+  // Advanced security init
   _initAntiCapture();
   _startExpirySweep();
   // Catches any expired backlog older than what gets paginated in below —
@@ -2565,7 +2556,7 @@ async function promoteToAdmin(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'admin' });
-    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true, silent: true, icon: 'star' });
+    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true });
     _logModeration('promoted', uid, name);
     toast(`${name} is now Admin`, '', 'star');
   } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
@@ -2592,7 +2583,7 @@ async function demoteMember(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'member' });
-    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true, silent: true, icon: 'dot' });
+    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true });
     _logModeration('demoted', uid, name);
     toast(`${name} is now a member`, '', 'ok');
   } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
@@ -2624,7 +2615,7 @@ async function blockMember(uid, name) {
     await roomRef.collection('members').doc(uid).update({
       online: false, approved: false, blocked: true,
     }).catch(() => {}); // best-effort — the block list above is what actually matters for re-entry
-    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true, silent: true, icon: 'trash' });
+    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true });
     // Force-rotate now rather than waiting for the reactive "member left"
     // trigger — that path depends on a live presence listener noticing the
     // departure, which (per a real bug already fixed once) doesn't
@@ -2682,20 +2673,6 @@ async function openMemberDetail(uid, m) {
   const online = _isTrulyOnline(uid, m);
   statusEl.textContent = online ? '● Online' : 'Offline';
   statusEl.className = 'md-row-value ' + (online ? 'status-online' : 'status-offline');
-
-  // Last-seen is only meaningful while they're offline — while online it'd
-  // just duplicate "● Online" a row down, so the row stays hidden then.
-  const lastSeenRow = $('md-lastseen-row'), lastSeenEl = $('md-lastseen');
-  if (lastSeenRow && lastSeenEl) {
-    const seenMs = isMe ? Date.now() : _hbMillis(m.lastSeen); // "you" are always current
-    if (online || !seenMs) {
-      lastSeenRow.style.display = 'none';
-    } else {
-      lastSeenRow.style.display = '';
-      lastSeenEl.textContent = _fmtLastSeen(seenMs);
-      lastSeenEl.title = new Date(seenMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-    }
-  }
 
   const approvalEl = $('md-approval');
   if (m.blocked) { approvalEl.textContent = 'Blocked'; approvalEl.className = 'md-row-value status-blocked'; }
@@ -2860,67 +2837,6 @@ function startRoomListener() {
 }
 
 // ─── Silent auto epoch rotation (admin only) ─────────────────────────────────
-// ─── Session HMAC — local integrity token ────────────────────────────────────
-// Generates a per-session HMAC key used to sign state.me locally.
-// Prevents a memory-patching attacker from changing their UID/role mid-session
-// without being caught on the next heartbeat.
-async function _initSessionHmac() {
-  try {
-    _sessionHmacKey = await crypto.subtle.generateKey(
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']
-    );
-  } catch { _sessionHmacKey = null; }
-}
-
-async function _signSession(me) {
-  if (!_sessionHmacKey || !me) return null;
-  try {
-    const buf = new TextEncoder().encode(`${me.id}|${me.role}|${me.joinedAt}`);
-    const sig = await crypto.subtle.sign('HMAC', _sessionHmacKey, buf);
-    return _b64uEnc(sig);
-  } catch { return null; }
-}
-
-async function _verifySession(me, token) {
-  if (!_sessionHmacKey || !me || !token) return true; // no key = skip check
-  try {
-    const buf = new TextEncoder().encode(`${me.id}|${me.role}|${me.joinedAt}`);
-    return await crypto.subtle.verify('HMAC', _sessionHmacKey, _b64uDec(token), buf);
-  } catch { return false; }
-}
-
-// Re-signs _sessionToken against the CURRENT state.me. Call this at every
-// point the app itself legitimately establishes or changes state.me's
-// identity/role — otherwise a real promotion/demotion would make the next
-// _checkSessionIntegrity() call below indistinguishable from an actual
-// attack and force a false-positive logout.
-async function _resignSession() {
-  _sessionToken = await _signSession(state.me);
-}
-
-// The actual tamper check: recomputes the HMAC from whatever state.me
-// currently holds and compares it against the token minted the last time
-// the app itself (not a memory patch) set state.me's id/role/joinedAt. A
-// mismatch means something changed state.me's identity outside every path
-// this file itself re-signs through — e.g. a devtools/extension/injected-
-// script mutation of state.me.role mid-session — and is treated as a
-// confirmed integrity violation, not a glitch to retry past.
-async function _checkSessionIntegrity() {
-  if (!_sessionToken || !state.me) return; // nothing to check yet
-  const ok = await _verifySession(state.me, _sessionToken);
-  if (ok) return;
-  _integrityViolations++;
-  _log('error', `[MIUT] Session integrity check failed (#${_integrityViolations}) — state.me was altered outside a trusted re-sign path.`);
-  // Don't keep operating on a session we can no longer vouch for: drop the
-  // local session and send the person back to the join screen rather than
-  // silently continuing with (possibly attacker-controlled) role/identity
-  // state. This mirrors handleBlocked()'s own "stop trusting this session"
-  // behavior rather than inventing a new recovery path.
-  try { localStorage.removeItem(CONFIG.SESSION_KEY); } catch {}
-  toast('Session ended', 'Something changed your session unexpectedly, so it was closed for safety.', 'err');
-  location.reload();
-}
-
 // ─── Canary injection detector ────────────────────────────────────────────────
 // Every docId seen from Firestore is registered. If a message is re-delivered
 // with the same docId but different content, it's a replay/injection attack.
@@ -3006,19 +2922,10 @@ const _purgeTimers = new Map();
 
 function _isPurger() {
   const me = state.me?.id;
-  if (!me || !_rawMembersSnap) return true;
+  if (!me || !_lastMembersSnap) return true;
   let min = null;
-  const now = Date.now();
-  // Live-ness (online flag AND a recent-enough lastSeen — see _isLiveMember),
-  // not just the raw `online` flag: a member whose tab died without ever
-  // writing `online:false` (the whole reason CONFIG.PRESENCE_STALE_MS
-  // exists) would otherwise look like a valid, perpetually-elected purger
-  // that never actually purges anything. Reads _rawMembersSnap (the full
-  // roster, always kept current — see _applyPresence) rather than
-  // _lastMembersSnap, which now holds the full roster for a different
-  // reason (see the comment above renderMembers' call site).
-  _rawMembersSnap.docs.forEach(d => {
-    if (_isLiveMember(d.data(), d.id, me, now) && (min === null || d.id < min)) min = d.id;
+  _lastMembersSnap.docs.forEach(d => {
+    if (d.data()?.online && (min === null || d.id < min)) min = d.id;
   });
   return min === null || min === me;
 }
@@ -3362,7 +3269,7 @@ async function _autoRotateEpoch(reason) {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
     _msgsSinceEpoch = 0;
-    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`, null, null, { silent: true, icon: 'key' });
+    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`);
   } catch (e) {
     // This used to fail completely silently. Auto-rotation on a member
     // leaving is the ONLY mechanism this app has for cutting off a departed
@@ -3394,7 +3301,7 @@ async function rotateKey() {
   try {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
-    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`, null, null, { silent: true, icon: 'key' });
+    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`);
     toast('Key rotated', `Epoch ${newEpoch} now active`, 'key');
   } catch(e) { errToast('Couldn\u2019t rotate the key', e); }
 }
@@ -3445,12 +3352,6 @@ async function loadCachedMessages() {
       cachedHigh = cached.reduce((m, r) => Math.max(m, r.ts || 0), 0);
       _lastCachedTs = Math.max(_lastCachedTs, cachedHigh);
       scrollBottom();
-      // Whatever's already on screen the instant the room opens (cached
-      // history, before any scroll or new live message) needs acking too —
-      // otherwise a short room nobody scrolls in never gets its last
-      // screenful of history marked read until something else happens to
-      // trigger a scan.
-      setTimeout(_markVisibleAsRead, 300);
     }
   } catch (e) {}
 
@@ -3529,7 +3430,7 @@ async function fetchHistoryOnce(code, cachedHigh = 0) {
     }
 
     _healChunksSoon();
-    if (hasNew) { scrollBottom(); setTimeout(_markVisibleAsRead, 300); }
+    if (hasNew) scrollBottom();
 
     // Show "load earlier" button if there are more messages
     if (!cachedHigh) _updateLoadEarlierBtn();
@@ -3616,23 +3517,6 @@ function _hbMillis(v) {
   return typeof v === 'number' ? v : 0;
 }
 
-// Friendly "last seen" phrasing for the member-detail modal — used instead
-// of a raw timestamp because "3 minutes ago" is what people actually want
-// to know, with the full date/time still available on hover via title=.
-function _fmtLastSeen(ms) {
-  if (!ms) return null;
-  const diff = Date.now() - ms;
-  if (diff < 0) return 'just now'; // clock skew guard
-  const m = Math.floor(diff / 60000);
-  if (m < 1)  return 'just now';
-  if (m < 60) return `${m} minute${m === 1 ? '' : 's'} ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h} hour${h === 1 ? '' : 's'} ago`;
-  const d = Math.floor(h / 24);
-  if (d < 7)  return `${d} day${d === 1 ? '' : 's'} ago`;
-  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
 function _isLiveMember(m, uid, myId, now) {
   if (!m || m.online !== true) return false;
   if (uid === myId) return true;
@@ -3688,6 +3572,7 @@ async function _applyPresence(code, snap, fromTimer) {
   _rawMembersSnap = snap;
   const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
   const _realOnlineCount = _liveNow.length;
+  const liveSnap = _liveSnap(snap, _liveNow);
   const changed = _onlineCount !== _realOnlineCount;
   _onlineCount = _realOnlineCount;
 
@@ -3729,14 +3614,8 @@ async function _applyPresence(code, snap, fromTimer) {
   }
 
   updateOnlineUI();
-  // The FULL roster (online and offline both) — not the online-only subset
-  // this used to hold — so renderMembers() actually gets a chance to show
-  // offline members at all (it already computes each member's own
-  // online/offline status itself via _isTrulyOnline; it was never the one
-  // that needed a pre-filtered list). _isPurger() no longer reads this
-  // variable (see its own comment) specifically so that change is safe here.
-  _lastMembersSnap = snap;
-  renderMembers(snap);
+  _lastMembersSnap = liveSnap;
+  renderMembers(liveSnap);
 
   if (fromTimer) return;
 
@@ -3963,7 +3842,7 @@ export function startChatListeners() {
               // PART 5: afterReceive hook
               let _rcvPayload = { id, data };
               if (typeof runHooks === 'function') _rcvPayload = await runHooks('afterReceive', _rcvPayload);
-              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id, undefined, { live: true });
+              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id);
             } // end trackNonce
           } // end validateMessageTimestamp
           hasNew = true;
@@ -4080,7 +3959,6 @@ function renderMembers(snap) {
     // D7: Live-update own role if promoted while in the room
     if (doc.id === state.me?.id && m.role === 'admin' && !_isAdmin) {
       _isAdmin = true; state.me.role = 'admin'; saveSession();
-      _resignSession(); // legitimate role change — re-anchor the integrity token to it
       updateAdminBadge();
       toast('You are now an admin ◆', 'You can approve new members.', 'star');
     }
@@ -4642,36 +4520,15 @@ function closeMsgInfo() {
 async function _showMsgInfo(docId) {
   const overlay = $('msg-info-modal');
   if (!overlay || !state.roomCode || !db) return;
-  // Open the modal immediately with a loading state, THEN fetch — tapping
-  // "message info" used to do the opposite (fetch the message doc, then
-  // separately fetch every reader's name, all before anything appeared),
-  // so on a slow connection the tap looked like it did nothing for a
-  // second or more. Showing the shell first makes the tap feel instant;
-  // the spinner fills in underneath it the moment each round-trip resolves.
-  const rowsEl = $('mi-rows');
-  rowsEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
-  $('mi-readby-label').style.display = 'none';
-  $('mi-readers').innerHTML = '';
-  overlay.style.display = 'flex';
-
   let data;
   try {
     const snap = await db.collection('rooms').doc(state.roomCode).collection('messages').doc(docId).get();
     data = snap.exists ? snap.data() : null;
   } catch {
-    if (overlay.style.display === 'none') return; // closed while the fetch was in flight
-    rowsEl.innerHTML = '';
     toast('Message info', "Couldn't load the details. Please try again.", 'err');
-    closeMsgInfo();
     return;
   }
-  if (overlay.style.display === 'none') return; // closed before the fetch resolved — don't resurrect it
-  if (!data) {
-    rowsEl.innerHTML = '';
-    toast('Message info', 'This message no longer exists.', 'warn');
-    closeMsgInfo();
-    return;
-  }
+  if (!data) { toast('Message info', 'This message no longer exists.', 'warn'); return; }
 
   const sentMs = _createdMs(data) || data.ts || 0;
   const readBy = data.readBy || {};
@@ -4716,28 +4573,18 @@ async function _showMsgInfo(docId) {
     if (!readerIds.length) {
       readersEl.innerHTML = '<div class="mi-empty">Nobody has read this yet</div>';
     } else {
-      // Rows above are already visible at this point (STATUS already says
-      // "Read by N") — this is just filling in names underneath, so a
-      // small inline spinner here (not a full re-blank of the modal) keeps
-      // what's already shown in place while it resolves.
-      readersEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
-      // Earliest reader first — reads top-to-bottom like a timeline of who
-      // saw it and when, rather than an arbitrary object-key order.
-      const sortedReaderIds = [...readerIds].sort((a, b) => (readBy[a] || 0) - (readBy[b] || 0));
-      const people = await Promise.all(sortedReaderIds.map(async uid => {
+      const people = await Promise.all(readerIds.map(async uid => {
         try {
           const m = await db.collection('rooms').doc(state.roomCode).collection('members').doc(uid).get();
-          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room', readAt: readBy[uid] };
-        } catch { return { name: 'Member', readAt: readBy[uid] }; }
+          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room' };
+        } catch { return { name: 'Member' }; }
       }));
-      if (overlay.style.display === 'none') return; // closed while reader names were loading
-      readersEl.innerHTML = people.map(p => {
-        const when = p.readAt ? _fmtLastSeen(p.readAt) : '';
-        const full = p.readAt ? new Date(p.readAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
-        return `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span>${when ? `<span class="mi-reader-time" title="${esc(full)}">${esc(when)}</span>` : ''}</div>`;
-      }).join('');
+      readersEl.innerHTML = people.map(p =>
+        `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span></div>`
+      ).join('');
     }
   }
+  overlay.style.display = 'flex';
 }
 
 // ─── Audit log viewer ─────────────────────────────────────────────────────────
@@ -5033,11 +4880,6 @@ function startHeartbeat() {
         if (document.hidden) return;
         db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id)
           .update({ online: true, lastSeen: ts_now() }).catch(() => {});
-        // Catches a memory-patching attacker changing state.me's id/role
-        // mid-session without going through a trusted re-sign path — see
-        // _checkSessionIntegrity's own comment for exactly what this does
-        // and doesn't catch.
-        _checkSessionIntegrity().catch(() => {});
       });
       schedule();
     }, _heartbeatDelay());
@@ -5134,42 +4976,16 @@ document.addEventListener('visibilitychange', () => {
 // responsibility for the same user-facing notification is worth removing
 // outright rather than leaving as a latent double-fire risk.
 
-// Sends a `navigator.sendBeacon` to /api/presence-offline, which performs the
-// same {online:false, lastSeen} write server-side with a service account —
-// see that endpoint's own doc comment for exactly why a beacon is needed at
-// all (the direct Firestore write below needs an auth header sendBeacon
-// cannot attach, and is routinely killed mid-flight by page teardown before
-// it ever reaches the network). sendBeacon itself IS designed to survive
-// teardown, so this is what actually makes "closed the tab" show offline
-// promptly instead of only after CONFIG.PRESENCE_STALE_MS, without touching
-// the heartbeat interval (and its Firestore-write cost) at all.
-function _sendOfflineBeacon() {
-  if (!state.me || !state.roomCode || typeof navigator.sendBeacon !== 'function') return;
-  try {
-    const dbName = window.getCurrentDbName?.(state.roomCode) || 'miut-db0';
-    const blob = new Blob([JSON.stringify({ code: state.roomCode, uid: state.me.id, dbName })], { type: 'application/json' });
-    navigator.sendBeacon('/api/presence-offline', blob);
-  } catch {}
-}
-
-// Both events, deliberately: pagehide is the more reliable signal on mobile
-// Safari (see the pagehide listener above), beforeunload still fires first
-// on many desktop browsers. sendBeacon is safe to call more than once for
-// the same close — the server write is idempotent and cheap, and the
-// per-IP rate limit on this endpoint (functions/_middleware.js) comfortably
-// covers firing from both.
-window.addEventListener('pagehide', _sendOfflineBeacon);
 window.addEventListener('beforeunload', () => {
   if (!state.me || !state.roomCode || !db) return;
   clearMyTyping();
-  _sendOfflineBeacon();
   // Best-effort only — an async Firestore write started during beforeunload
   // frequently never completes before the page actually tears down, so this
-  // cannot be relied on to flip `online` to false promptly on its own. Kept
-  // as a second attempt alongside the beacon above (belt and suspenders);
-  // either one landing is enough, and if neither does, every UI surface
-  // that reads presence (_isTrulyOnline) still treats `online` as stale once
-  // `lastSeen` is older than CONFIG.PRESENCE_STALE_MS as the final backstop.
+  // cannot be relied on to flip `online` to false promptly. That's fine: every
+  // UI surface that reads presence (_isTrulyOnline) treats `online` as stale
+  // once `lastSeen` is older than CONFIG.PRESENCE_STALE_MS regardless of
+  // whether this write ever lands, so a closed tab shows offline to everyone
+  // else within that window even when this call is silently dropped.
   try {
     db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id)
       .update({ online: false, lastSeen: ts_now() }).catch(() => {});
@@ -5247,13 +5063,19 @@ async function sendMessage() {
   // own message would visibly lag even on a fast connection.
   const _localId = 'local_' + ts_client + '_' + Math.random().toString(36).slice(2, 8);
   _pendingMsgPayloads.set(_localId, msgData); // kept for tap-to-retry on failure
+  // The document id is chosen NOW (this is exactly what .add() does internally), and kept for any retry. If the first write
+  // reaches the server but its acknowledgement is lost, a retry through .add() would mint a NEW id and the room would get
+  // the message twice; with a fixed id the retry can check whether it already exists (see _setOnce).
+  const _msgRef = db.collection('rooms').doc(state.roomCode).collection('messages').doc();
+  _pendingMsgRefs.set(_localId, _msgRef);
   _pendingByTs.set(ts_client, _localId);
   await renderMsg(msgData, _localId);
   scrollBottom();
 
-  db.collection('rooms').doc(state.roomCode).collection('messages').add(msgData)
+  _setOnce(_msgRef, msgData, false)
     .then(ref => {
       _pendingMsgPayloads.delete(_localId);
+      _pendingMsgRefs.delete(_localId);
       _pendingByTs.delete(ts_client);
       _reconcileSentMessage(_localId, ref.id, msgData);
       _countMessageForAnalytics();
@@ -5316,6 +5138,7 @@ function _handleSendFailure(localId, roomCode, e) {
 const _SEND_AUTO_RETRY_MAX = 4;
 const _sendAutoRetries = new Map();  // localId → automatic attempts so far
 const _sendAutoPending = new Set();  // localIds with an auto-retry already scheduled
+const _pendingMsgRefs = new Map();       // localId → the DocumentReference chosen at first send (see _setOnce)
 const _pendingMsgPayloads = new Map(); // localId → full msgData, kept only until reconciled (for tap-to-retry)
 // ts_client → localId. Lets the live listener recognize a race where its own
 // 'added' event for this doc arrives before the add() promise resolves, so it
@@ -5360,6 +5183,18 @@ function _markMessageFailed(localId) {
 
 /** _retrySendFailed — re-attempts sending a failed optimistic message
  * using its original (already-encrypted) payload, no re-encryption needed. */
+/** Write `data` at a PRE-CHOSEN document, at most once. On a retry the earlier attempt may have reached the server even
+ *  though we never saw the acknowledgement — if the document is already there the message WAS sent, so do not write again. */
+async function _setOnce(ref, data, isRetry) {
+  if (isRetry) {
+    let snap = null;
+    try { snap = await ref.get(); } catch { /* offline/unreadable → fall through and try to write */ }
+    if (snap && snap.exists) return ref;
+  }
+  await ref.set(data);
+  return ref;
+}
+
 function _retrySendFailed(localId) {
   const wrap = document.querySelector(`.msg-wrapper[data-doc-id="${CSS.escape(localId)}"]`);
   const msgData = _pendingMsgPayloads.get(localId);
@@ -5370,9 +5205,12 @@ function _retrySendFailed(localId) {
   if (statusEl) statusEl.outerHTML = '<span class="msg-status msg-status-pending" title="Sending…">Sending…</span>';
 
   msgData.createdAt = ts_now(); // refresh — the old sentinel already failed once
-  db.collection('rooms').doc(state.roomCode).collection('messages').add(msgData)
+  const _ref = _pendingMsgRefs.get(localId) || db.collection('rooms').doc(state.roomCode).collection('messages').doc();
+  _pendingMsgRefs.set(localId, _ref);
+  _setOnce(_ref, msgData, true)
     .then(ref => {
       _pendingMsgPayloads.delete(localId);
+      _pendingMsgRefs.delete(localId);
       _sendAutoRetries.delete(localId);
       _pendingByTs.delete(msgData.ts);
       _reconcileSentMessage(localId, ref.id, msgData);
@@ -5389,26 +5227,12 @@ async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
   const _sts  = Date.now();
   const _senc = await enc(text, _roomCode, _me.id);
   // senderId required by Firestore rules (hasAll check on messages create)
-  //
-  // opts.silent: this event shouldn't clutter the chat thread itself (key
-  // rotations, admin promote/demote, member-settings changes) — it still
-  // rides the exact same message doc/pipeline (so it still gets a durable
-  // audit-log entry below, still expires with the room's normal message
-  // TTL, still reaches every other member in real time), but renderMsg()
-  // keeps its chat bubble out of view (CSS, not omitted — so the existing
-  // TTL-sweep DOM scan still finds and cleans it up like any other message)
-  // and shows everyone else a toast instead. Join/rejoin/leave/create stay
-  // silent:false — those stay visible in chat AND still toast live.
-  // opts.icon picks the toast icon other members see for this event; when
-  // omitted, renderMsg() falls back to a sensible default by event kind.
   await db.collection('rooms').doc(_roomCode).collection('messages').add({
     type:      'system',
     enc:       _senc,
     senderId:  _me.id,   // ← required by security rules
     createdAt: ts_now(),
     ts:        _sts,
-    silent:    !!opts.silent,
-    icon:      opts.icon || null,
   }).catch(() => {});
 
   // Also mirror this notice into the durable audit log (see _logModeration
@@ -5806,7 +5630,7 @@ function _scheduleDecryptRetry(wrap, data, docId, onHealed) {
   setTimeout(tryOnce, _DECRYPT_RETRY_DELAYS_MS[0]);
 }
 
-export async function renderMsg(data, docId, insertBeforeEl, renderOpts = {}) {
+export async function renderMsg(data, docId, insertBeforeEl) {
   if (data?.readBy && state.me?.id && data.readBy[state.me.id]) _ackedIds.add(docId);
   const area = $('messages-area'); if (!area) return;
 
@@ -5830,15 +5654,7 @@ export async function renderMsg(data, docId, insertBeforeEl, renderOpts = {}) {
 
   if (data.type === 'system') {
     const div = document.createElement('div');
-    // "silent" system events (key rotation, admin promote/demote, blocks,
-    // member-management-mode changes) still get a real DOM node — with its
-    // dataset below — so the existing TTL-sweep DOM scan still finds and
-    // cleans up this doc exactly like any other message; it's just hidden
-    // from view (see .msg-system-silent in style.css) so these no longer
-    // clutter the chat thread. They're still fully recorded: every sendSys
-    // call writes a durable, timestamped entry to the room's audit log
-    // (see openAuditLog), silent or not.
-    div.className = 'msg-system' + (data.silent ? ' msg-system-silent' : '');
+    div.className = 'msg-system';
     // data-ts/data-doc-id so _runExpirySweep (message TTL) can find and
     // delete this too — without these, system messages ("X joined",
     // "Key rotated", etc.) were completely invisible to that selector and
@@ -5853,14 +5669,6 @@ export async function renderMsg(data, docId, insertBeforeEl, renderOpts = {}) {
     const text = await dec(data.enc, state.roomCode, data.senderId);
     div.innerHTML = `<span>${esc(text)}</span>`;
     _placeMsg(area, div, data, insertBeforeEl);
-    // Only toast for a genuinely live event (renderOpts.live, set only by
-    // the real-time listener's docChanges 'added' handler) from someone
-    // else — never while loading cached/history messages (that would toast
-    // about things that already happened, possibly minutes or days ago)
-    // and never for your own action (you already know you just did it).
-    if (renderOpts.live && !isMine) {
-      toast(text, '', data.icon || (data.silent ? 'dot' : 'user'));
-    }
     return;
   }
 
@@ -7265,17 +7073,10 @@ function initScrollFab() {
       if (fromBottom < 60) {
         hideScrollFab();
         _setUnreadCount(0);
+        _markVisibleAsRead();
       } else if (fromBottom > 120) {
         showScrollFab();
       }
-      // Read-acking must NOT be gated to "near the bottom" — someone who
-      // scrolls up to reread older history is genuinely reading those
-      // messages too, and they used to never get ticked as read because
-      // this was previously only called inside the fromBottom<60 branch
-      // above. _scanVisibleForReads() already only acks whatever's
-      // actually inside the viewport, so it's safe (and correct) to run on
-      // every scroll tick regardless of scroll position.
-      _markVisibleAsRead();
     });
   }, { passive: true });
   fab.addEventListener('click', () => { scrollBottom(); hideScrollFab(); });
@@ -7413,6 +7214,125 @@ function _showSharePopup(url) {
   });
   pop.querySelector('#share-close-btn').addEventListener('click', () => pop.remove());
   pop.addEventListener('click', e => { if (e.target === pop) pop.remove(); });
+}
+
+/** The apps an invite can be sent to, as plain links — no SDKs, no tracking, nothing is sent anywhere until the person taps
+ *  one. Pure (link in, URLs out) so it can be tested. The room CODE is never part of any prefilled message: the link alone
+ *  does not get anyone in, and the code is the secret that has to travel separately. */
+function _shareTargets(url) {
+  const text = 'Join my MIUT room \u2014 you\u2019ll need the room code to get in.';
+  const full = text + ' ' + url, e = encodeURIComponent;
+  return [
+    { id: 'whatsapp', label: 'WhatsApp', href: 'https://wa.me/?text=' + e(full), newTab: true },
+    { id: 'telegram', label: 'Telegram', href: 'https://t.me/share/url?url=' + e(url) + '&text=' + e(text), newTab: true },
+    { id: 'sms',      label: 'Messages', href: 'sms:?&body=' + e(full) },
+    { id: 'email',    label: 'Email',    href: 'mailto:?subject=' + e('Join my MIUT room') + '&body=' + e(full) },
+  ];
+}
+
+/** 🔗 button: the in-app invite panel — QR, the link itself, one-tap sharing to apps, the room code, and (for admins)
+ *  revoking every link handed out so far. The Share button next to it still opens the phone's native share sheet. */
+async function showLinkPanel() {
+  if (!state.roomCode) return;
+  document.querySelectorAll('.link-sheet').forEach(n => n.remove());
+  const base = window.location.origin + window.location.pathname.replace('index.html', '');
+  const makeUrl = async () => `${base}#j=${await _inviteTagOf(state.roomCode)}`;
+  let url;
+  try { url = await makeUrl(); }
+  catch { toast('Invite link', 'Couldn\u2019t create the link. Please try again.', 'err'); return; }
+
+  const opener = document.activeElement;
+  const mk = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const copy = (text, title, msg) => {
+    const ok = () => toast(title, msg, 'link');
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(ok).catch(() => fbCopy(text, ok));
+    else fbCopy(text, ok);
+  };
+
+  const root = mk('div', 'link-sheet');
+  root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', 'Invite link');
+  const box = mk('div', 'link-sheet-inner');
+
+  const closeBtn = mk('button', 'link-sheet-close icon-btn'); closeBtn.type = 'button'; closeBtn.setAttribute('aria-label', 'Close');
+  closeBtn.innerHTML = '<svg viewBox="0 0 20 20" fill="none" width="16" height="16" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+
+  // QR + link
+  const qr = mk('img', 'link-qr'); qr.alt = 'QR code for the invite link'; qr.width = 150; qr.height = 150;
+  const qrNote = mk('p', 'link-note', 'Scan to open the invite. The room code is not in the link \u2014 send it separately.');
+  const urlInput = mk('input', 'link-url'); urlInput.type = 'text'; urlInput.readOnly = true; urlInput.setAttribute('aria-label', 'Invite link');
+  urlInput.addEventListener('focus', () => urlInput.select());
+  const copyBtn = mk('button', 'link-btn', 'COPY'); copyBtn.type = 'button';
+  const row = mk('div', 'link-row'); row.append(urlInput, copyBtn);
+
+  // Share to apps
+  const appsTitle = mk('div', 'link-sec-title', 'SEND VIA');
+  const apps = mk('div', 'link-apps');
+  const anchors = _shareTargets(url).map(t => {
+    const a = mk('a', 'link-app', t.label); a.dataset.app = t.id;
+    if (t.newTab) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+    apps.appendChild(a); return [t.id, a];
+  });
+  let nativeBtn = null;
+  if (navigator.share) {
+    nativeBtn = mk('button', 'link-app', 'More apps\u2026'); nativeBtn.type = 'button';
+    nativeBtn.addEventListener('click', () => navigator.share({ title: 'Join my MIUT room', text: 'Tap to join \u2014 you\u2019ll need the room code to get in.', url }).catch(() => {}));
+    apps.appendChild(nativeBtn);
+  }
+
+  // Room code (the secret that must travel separately)
+  const codeTitle = mk('div', 'link-sec-title', 'ROOM CODE');
+  const codeBtn = mk('button', 'link-btn secondary wide', 'COPY ROOM CODE'); codeBtn.type = 'button';
+  const codeFine = mk('p', 'link-fine', 'Send the code in a different message or app from the link \u2014 anyone who has both can join.');
+
+  // Revoke
+  const revTitle = mk('div', 'link-sec-title', 'REVOKE');
+  const resetBtn = mk('button', 'link-btn danger', 'RESET INVITE LINK'); resetBtn.type = 'button';
+  const canManage = _canManage();
+  resetBtn.disabled = !canManage;
+  const revFine = mk('p', 'link-fine', canManage
+    ? 'Makes every invite link shared so far stop working. People already in the room are not affected, and the encryption key is unchanged.'
+    : 'Only room admins can reset the invite link.');
+  const status = mk('p', 'link-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+
+  box.append(closeBtn, mk('div', 'link-sheet-title', 'INVITE LINK'), qr, qrNote, row,
+             appsTitle, apps, codeTitle, codeBtn, codeFine, revTitle, resetBtn, revFine, status);
+  root.appendChild(box);
+  document.body.appendChild(root);
+
+  const refresh = () => {
+    urlInput.value = url;
+    qr.src = window.MiutQR?.dataUrl(url, { fg: '#4ecdc4', bg: '#091413' }) || '';
+    qr.style.display = qr.src ? '' : 'none';
+    const targets = _shareTargets(url);
+    for (const [id, a] of anchors) a.href = targets.find(t => t.id === id).href;
+  };
+  refresh();
+
+  let closed = false;
+  const onKey = e => { if (e.key === 'Escape' && !$('nx-confirm')) { e.preventDefault(); closeSheet(); } };   // a confirm dialog on top gets Escape first
+  function closeSheet() {
+    if (closed) return; closed = true;
+    document.removeEventListener('keydown', onKey);
+    root.remove();
+    try { opener && opener.focus && opener.focus(); } catch {}
+  }
+  document.addEventListener('keydown', onKey);
+  closeBtn.addEventListener('click', closeSheet);
+  root.addEventListener('click', e => { if (e.target === root) closeSheet(); });
+
+  copyBtn.addEventListener('click', () => copy(url, 'Invite link copied', 'Send the room code separately.'));
+  codeBtn.addEventListener('click', () => copy(state.roomCode, 'Room code copied', 'Send it separately from the link.'));
+  resetBtn.addEventListener('click', async () => {
+    if (!_canManage()) return;
+    const before = _roomInviteEpoch;
+    resetBtn.disabled = true;
+    try { await rotateInviteLink(); } finally { resetBtn.disabled = !_canManage(); }
+    if (_roomInviteEpoch !== before && !closed) {          // it really was reset → show the NEW link/QR, never the dead one
+      try { url = await makeUrl(); refresh(); status.textContent = 'New link ready \u2713 \u2014 the old one no longer works.'; }
+      catch { status.textContent = 'Link reset. Close and reopen this panel for the new link.'; }
+    }
+  });
+  setTimeout(() => closeBtn.focus(), 30);
 }
 
 function _legacyInviteCode() {
@@ -7655,7 +7575,7 @@ async function _handoffAdminRole(roomCodeOverride, meOverride) {
       await db.collection('rooms').doc(_roomCode)
         .collection('members').doc(nextUid)
         .update({ role: 'admin' });
-      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me, { silent: true, icon: 'star' });
+      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me);
     }
   } catch {}
 }
@@ -7934,12 +7854,9 @@ function toggleMembersManage() {
       toast(
         on ? 'Member controls ON' : 'Member controls OFF',
         on ? 'Every member can now remove users and edit settings' : 'Only admins can manage the room',
-        on ? 'lock' : 'shield'
+        on ? 'lock' : '🔓'
       );
-      sendSys(
-        on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`,
-        null, null, { silent: true, icon: 'shield' }
-      ).catch(() => {});
+      sendSys(on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`).catch(() => {});
     })
     .catch(() => { const t = $('members-manage-toggle'); if (t) t.checked = !on; });
 }
@@ -8403,6 +8320,7 @@ function _wireAllHandlers() {
     e.addEventListener(evt, fn);
   };
   wireOnce('share-room-btn', 'click', () => shareRoomLink());
+  wireOnce('link-room-btn',  'click', () => showLinkPanel());
   wireOnce('settings-btn',   'click', () => openSettings());
   wireOnce('btn-logout',     'click', () => handleLogout());
   // room-code-pill may already be wired above — guard it
@@ -8431,8 +8349,7 @@ function _wireAllHandlers() {
   if (searchClose) searchClose.addEventListener('click', () => toggleSearch());
 
   // ── Reply bar ─────────────────────────────────────────────────────────────────
-  on('reply-bar-close', 'click', () => clearReply());
-  // reply-bar-close is a button inside reply-bar — also wire by class
+  // reply-bar-close is a button inside reply-bar (a class, not an id) — wired by class
   document.querySelectorAll('.reply-bar-close').forEach(b => {
     b.addEventListener('click', () => clearReply());
   });
@@ -8589,7 +8506,6 @@ function _wireAllHandlers() {
 
   // ── Media viewer ──────────────────────────────────────────────────────────────
   on('media-viewer', 'click', () => _loadFileTransfer.peek()?.closeMediaViewer());
-  on('mv-close',     'click', e => { e.stopPropagation(); _loadFileTransfer.peek()?.closeMediaViewer(); });
 
   // ── Post-leave feedback modal ────────────────────────────────────────────────
   on('btn-report-problem', 'click', () => openLiveReportModal());

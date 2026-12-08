@@ -194,6 +194,27 @@ service cloud.firestore {
       allow read, update, delete: if false;
     }
 
+    // Per-UID cooldown between room creations. This is a stopgap against
+    // direct Firestore access that bypasses the Workers API entirely (and
+    // therefore /api/rate-limit too) -- it only matters until Firebase App
+    // Check enforcement is turned on for every shard, at which point this
+    // becomes redundant and can be removed. get() always reads the current
+    // committed value regardless of what else is in the same batch, so
+    // this doesn't depend on same-batch write visibility.
+    //
+    // IMPORTANT: src/app/app.js's room-creation batch unconditionally also
+    // writes quota/{uid} -- without this match block, that write (and so the
+    // whole atomic batch, room doc included) is rejected by Firestore's
+    // default-deny, which breaks room creation entirely. This exact gap has
+    // reappeared multiple times across separate edits to this file -- keep
+    // this block whenever rules are restructured.
+    match /quota/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow write: if isSignedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['lastRoomCreatedAt'])
+        && request.resource.data.lastRoomCreatedAt == request.time;
+    }
+
     match /rooms/{roomCode} {
       allow get: if isSignedIn();
       allow list: if false;
@@ -201,7 +222,15 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && request.resource.data.creatorId == request.auth.uid
         && request.resource.data.keys().hasAll(['creatorId','createdAt'])
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt == request.time
+        // The same atomic batch MUST also write quota/{uid} = request.time. Without this, anyone using the SDK/REST API
+        // directly could simply omit the quota write and create rooms back to back (the check below only looks at an
+        // EXISTING quota doc). getAfter() sees the state after the batch, so a room create that skips it is rejected.
+        && getAfter(/databases/$(database)/documents/quota/$(request.auth.uid)).data.lastRoomCreatedAt == request.time
+        && (
+          !exists(/databases/$(database)/documents/quota/$(request.auth.uid))
+          || request.time > get(/databases/$(database)/documents/quota/$(request.auth.uid)).data.lastRoomCreatedAt + duration.value(60, 's')
+        );
 
       allow update: if isSignedIn()
         && request.resource.data.creatorId == resource.data.creatorId

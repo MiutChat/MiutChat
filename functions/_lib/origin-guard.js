@@ -16,7 +16,7 @@
  *
  * Configuration (Cloudflare Pages → Settings → Environment variables)
  *   MIUT_ALLOWED_ORIGINS   comma-separated origins or hosts, e.g. "https://miutchat.pages.dev,https://chat.example.com".
- *                          Same variable validate-room / expire-room / rate-limit already use. Default: miutchat.pages.dev only.
+ *                          Same variable expire-room / rate-limit already use. Default: miutchat.pages.dev only.
  *                          Preview deployments (<hash>.miutchat.pages.dev) are NOT allowed unless listed.
  *   MIUT_ORIGIN_MODE       "enforce" (default) | "report" (log what WOULD be blocked, allow it) | "off"
  *   MIUT_ENV=development   additionally allows localhost / 127.0.0.1 (local `wrangler pages dev`). Never set in production.

@@ -134,7 +134,7 @@ MiutChat/
 │   │   └── analytics-store.js      Schema, validation and Firestore writes for the anonymous usage
 │   │                              counters — see "Anonymous usage analytics" below
 │   └── api/
-│       ├── health.js  rate-limit.js  canary.js  validate-room.js  csp-report.js  notify.js
+│       ├── health.js  rate-limit.js  canary.js  csp-report.js  notify.js
 │       ├── config.js              Tells the client which Firebase shard projects are active
 │       ├── shard-registry.js      Authoritative "which shard is this room on" service
 │       ├── analytics.js           HTTP endpoint for the anonymous usage counters (functions/_lib/analytics-store.js)
@@ -267,3 +267,9 @@ Contributions are welcome. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the co
 ## License
 
 Treat the code as all-rights-reserved by default — open an issue if you'd like to use it elsewhere and want to check in first.
+
+## Uptime monitoring
+
+`GET /api/health` returns `{ "status": "ok", "version": …, "colo": … }` for an external uptime monitor (UptimeRobot, Better
+Stack, …). Nothing inside MiutChat calls it. It reveals only the build version and the Cloudflare data-centre code, is
+rate limited like every other `/api` route, and works without any headers (monitors are not browsers).

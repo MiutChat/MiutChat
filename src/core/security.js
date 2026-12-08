@@ -234,7 +234,6 @@ let _spUsername     = 'ANONYMOUS';
 let _spWatermarkEl  = null;
 let _spBlurEl       = null;
 let _spTimerID      = null;
-let _spDevtoolsSize = { w: 0, h: 0 };
 
 const _SP_BLUR_CLASS     = 'sp-blur-active';
 const _SP_WATERMARK_ID   = '__sp_wm';

@@ -275,14 +275,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .mi-reader-name{font-family:var(--fmono);font-size:.7rem;color:var(--text);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mi-reader-time{font-family:var(--fmono);font-size:.62rem;color:var(--text2);flex-shrink:0;white-space:nowrap}
 .mi-empty{font-family:var(--fmono);font-size:.68rem;color:var(--text3);padding:14px;text-align:center;border:1px dashed var(--border);border-radius:var(--r2)}
-.mi-loading{display:flex;align-items:center;justify-content:center;padding:18px}
-/* .mi-reader-time used to be hidden below 380px width to avoid crowding —
-   but on a typical ~360-375px Android phone (most phones, in portrait) that
-   meant the timestamp some people explicitly want (message-info "read by",
-   and the Audit Log) was invisible outright, not just tight. .mi-reader-name
-   already truncates with an ellipsis (flex:1 + overflow:hidden above) and
-   .mi-reader-time has flex-shrink:0, so the two already share the row
-   correctly on any real phone width — the name just gives way first. */
+@media (max-width:380px){.mi-reader-time{display:none}}
 .md-action-btn:hover{background:var(--teal-dim)}
 .md-action-btn.danger{border-color:rgba(255,95,95,.4);color:var(--danger)}
 .md-action-btn.danger:hover{background:rgba(255,95,95,.12)}
@@ -384,13 +377,6 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-system{display:flex;justify-content:center;margin:6px 0;flex-shrink:0;animation:sys-in var(--slow) var(--out) both}
 @keyframes sys-in{from{opacity:0;transform:scaleX(.85)}to{opacity:1;transform:scaleX(1)}}
 .msg-system span{font-family:var(--fmono);font-size:.6rem;letter-spacing:1.5px;color:var(--text2);background:var(--bg2);border:1px solid var(--border2);padding:3px 18px;border-radius:100px}
-/* Key-rotation / admin-promote-demote / block / member-management-mode
-   events: kept in the DOM (so the existing message-TTL sweep still finds
-   and cleans them up like any other message) but not shown in the chat
-   thread itself — these are reviewable in the room's Audit Log instead,
-   and every member still gets a live toast when one happens. See sendSys()
-   / renderMsg() in app.js for the "silent" system-message mechanism. */
-.msg-system-silent{display:none}
 .load-earlier-btn{display:block;width:calc(100% - 32px);margin:8px 16px 4px;padding:9px 0;background:transparent;border:1px solid var(--border);border-radius:var(--r);color:var(--text2);font-family:var(--fui);font-size:.66rem;font-weight:700;letter-spacing:2px;flex-shrink:0;transition:background var(--fast) ease,color var(--fast) ease,transform var(--fast) var(--spring)}
 .load-earlier-btn:hover{background:rgba(78,205,196,.07);color:var(--teal)}
 .load-earlier-btn:disabled{opacity:.4;cursor:not-allowed}
@@ -1054,6 +1040,28 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
   width:100%;padding:12px;font-size:.7rem;letter-spacing:2px;
   border-radius:12px;margin-top:2px;
 }
+
+/* ── Invite link panel (🔗 button beside Share) ───────────────────── */
+.link-sheet{position:fixed;inset:0;z-index:5000;background:rgba(0,0,0,.82);display:flex;align-items:flex-end;justify-content:center;animation:glass-in .3s var(--spring-soft) both}
+.link-sheet-inner{position:relative;width:100%;max-width:400px;max-height:92vh;overflow-y:auto;overscroll-behavior:contain;background:var(--glass2);border:1px solid var(--border);border-radius:22px 22px 0 0;padding:20px 20px calc(24px + env(safe-area-inset-bottom,0px));box-shadow:var(--sh-glass)}
+@media (min-width:560px){.link-sheet{align-items:center;padding:20px}.link-sheet-inner{border-radius:22px}}
+.link-sheet-title{font-family:var(--fui);font-size:.76rem;font-weight:700;letter-spacing:3px;color:var(--text);margin:0 44px 14px 0}
+.link-sheet-close{position:absolute;top:10px;right:10px}
+.link-qr{display:block;width:150px;height:150px;border-radius:12px;margin:0 auto 6px}
+.link-note{font-size:.62rem;color:var(--text2);text-align:center;margin:0 0 12px;line-height:1.5}
+.link-row{display:flex;gap:8px;align-items:stretch}
+.link-url{flex:1;min-width:0;font-family:var(--fmono);font-size:.6rem;color:var(--teal);background:var(--teal-dim);border:1px solid var(--teal-b);border-radius:10px;padding:9px 10px;text-overflow:ellipsis}
+.link-btn{padding:10px 14px;border-radius:10px;border:1px solid var(--teal);background:var(--teal);color:#04201e;font-size:.64rem;font-weight:700;letter-spacing:1.5px;cursor:pointer;white-space:nowrap}
+.link-btn.secondary{background:transparent;color:var(--text);border-color:var(--border)}
+.link-btn.danger{background:transparent;color:var(--danger);border-color:var(--danger);width:100%}
+.link-btn.wide{width:100%}
+.link-btn[disabled]{opacity:.45;cursor:not-allowed}
+.link-sec-title{font-family:var(--fui);font-size:.62rem;font-weight:700;letter-spacing:2px;color:var(--text2);margin:18px 0 8px}
+.link-apps{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.link-app{display:flex;align-items:center;justify-content:center;padding:12px 8px;border-radius:12px;border:1px solid var(--border);background:var(--surf2);color:var(--text);font-size:.68rem;font-weight:600;letter-spacing:.5px;text-decoration:none;cursor:pointer;text-align:center}
+.link-app:hover,.link-app:focus-visible{border-color:var(--teal);outline:none}
+.link-fine{font-size:.6rem;color:var(--text2);line-height:1.55;margin:6px 0 0}
+.link-status{font-size:.62rem;color:var(--teal);margin:8px 0 0;min-height:1em}
 
 /* ── Screenshot protection overlay ──────────────────────────────── */
 #__ss_blur{
