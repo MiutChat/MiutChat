@@ -14,7 +14,7 @@ function loadRoomId() {
   const b = src.indexOf('/* ROOM-ID-END */');
   assert.ok(a > 0 && b > a);
   const win = {};
-  new Function('window', src.slice(a, b) + '\nwindow.__test = { roomDocId, roomHashId, installRoomIds, resolveRoom };')(win);
+  new Function('window', src.slice(a, b) + '\nwindow.__test = { roomDocId, roomHashId, installRoomIds };')(win);
   return win.__test;
 }
 
@@ -259,55 +259,36 @@ function fakeFs(existing) {
 }
 
 test('new rooms use the hashed id and cost a single read', async () => {
-  const { installRoomIds, roomHashId, resolveRoom } = loadRoomId();
+  const { installRoomIds, roomHashId } = loadRoomId();
   const code = 'fresh-room-code';
   const fsx = installRoomIds(fakeFs(new Set(['rooms/' + roomHashId(code)])));
   const snap = await fsx.collection('rooms').doc(code).get();
   assert.strictEqual(snap.exists, true);
   assert.strictEqual(fsx.reads.length, 1);
-  assert.strictEqual(await resolveRoom(fsx, code), false);
   assert.strictEqual(fsx.collection('rooms').doc(code).path, 'rooms/' + roomHashId(code));
 });
 
-test('old rooms stored under the raw code are found and keep working', async () => {
-  const { installRoomIds, roomHashId, roomDocId, resolveRoom } = loadRoomId();
+test('a room is only ever addressed by its hashed id; the plaintext code is never read', async () => {
+  const { installRoomIds, roomHashId, roomDocId } = loadRoomId();
   const code = 'old room code 42';
   const fsx = installRoomIds(fakeFs(new Set(['rooms/' + code, 'rooms/' + code + '/members/u1'])));
-  assert.strictEqual(fsx.collection('rooms').doc(code).path, 'rooms/' + roomHashId(code));
   const snap = await fsx.collection('rooms').doc(code).get();
-  assert.strictEqual(snap.exists, true);
-  assert.strictEqual(snap.path, 'rooms/' + code);
-  assert.strictEqual(roomDocId(code), code);
-  assert.strictEqual(fsx.collection('rooms').doc(code).path, 'rooms/' + code);
-  assert.strictEqual(fsx.collection('rooms').doc(code).collection('members').doc('u1').path, 'rooms/' + code + '/members/u1');
-  const before = fsx.reads.length;
-  await fsx.collection('rooms').doc(code).get();
-  assert.strictEqual(fsx.reads.length, before + 1);
-  assert.strictEqual(await resolveRoom(fsx, code), true);
-});
-
-test('resolveRoom switches an old room to its raw path before any sub-collection read', async () => {
-  const { installRoomIds, roomHashId, resolveRoom } = loadRoomId();
-  const code = 'legacy-resolve-me';
-  const fsx = installRoomIds(fakeFs(new Set(['rooms/' + code])));
-  assert.strictEqual(await resolveRoom(fsx, code), true);
-  assert.strictEqual(fsx.collection('rooms').doc(code).collection('members').doc('u').path, 'rooms/' + code + '/members/u');
-  assert.notStrictEqual(fsx.collection('rooms').doc(code).path, 'rooms/' + roomHashId(code));
-});
-
-test('a code that exists nowhere stays on the hashed id and the flag id is always hashed', async () => {
-  const { installRoomIds, roomHashId, roomDocId, resolveRoom } = loadRoomId();
-  const code = 'nobody-made-this';
-  const fsx = installRoomIds(fakeFs(new Set()));
-  const snap = await fsx.collection('rooms').doc(code).get();
-  assert.strictEqual(snap.exists, false);
-  assert.strictEqual(fsx.reads.length, 2);
-  assert.strictEqual(await resolveRoom(fsx, code), false);
+  assert.strictEqual(snap.exists, false, 'a doc stored under the raw code must not be found');
+  assert.deepStrictEqual(fsx.reads, ['rooms/' + roomHashId(code)], 'exactly one read, and only of the hashed id');
   assert.strictEqual(roomDocId(code), roomHashId(code));
-  const legacyFs = installRoomIds(fakeFs(new Set(['rooms/legacy-flag-code'])));
-  await legacyFs.collection('rooms').doc('legacy-flag-code').get();
-  assert.strictEqual(roomDocId('legacy-flag-code'), 'legacy-flag-code');
-  assert.match(roomHashId('legacy-flag-code'), /^r[A-Za-z0-9_-]{43}$/);
+  assert.strictEqual(roomDocId(roomHashId(code)), roomHashId(code), 'a hashed id passes through unchanged');
+  assert.strictEqual(fsx.collection('rooms').doc(code).collection('members').doc('u1').path, 'rooms/' + roomHashId(code) + '/members/u1');
+  assert.match(roomHashId(code), /^r[A-Za-z0-9_-]{43}$/);
+});
+
+test('no plaintext-room fallback remains in the client, the registry or the config', () => {
+  const read = f => fs.readFileSync(path.join(root, f), 'utf8');
+  const db = read('src/core/db-manager.js'), app = read('src/app/app.js'), reg = read('functions/api/shard-registry.js');
+  for (const [name, text] of [['db-manager', db], ['app', app], ['shard-registry', reg]]) {
+    assert.doesNotMatch(text, /__miutIsLegacyRoom|__miutResolveRoom|markLegacy|REGISTRY_LEGACY|legacyEnabled|legacyCode|noLegacy/, name);
+  }
+  assert.doesNotMatch(reg, /action === 'migrate'/);
+  assert.ok(!fs.existsSync(path.join(root, 'docs', 'LEGACY-ROOMS.md')));
 });
 
 test('no ad scripts or ad files remain anywhere', () => {
@@ -537,6 +518,29 @@ test('a healthy rate limiter still blocks when it says to wait, and the key is t
   assert.strictEqual(res.status, 429);
   assert.strictEqual(res.headers.get('Retry-After'), '7');
   assert.ok(seen.length === 1 && !seen[0].includes('198.51.100'));
+});
+
+test('each api request costs one Durable Object call at most, and only where the DO is the real limiter', async () => {
+  const mw = await loadMiddleware();
+  const callsFor = async (route, method = 'POST') => {
+    let calls = 0;
+    const env = { MIUT_RL: fakeKv(), MIUT_RL_DO: doBinding(async () => { calls++; return new Response(JSON.stringify({ wait: 0 })); }) };
+    const ctx = mwCtx(env);
+    ctx.request = new Request('https://miutchat.pages.dev' + route, { method, headers: { 'CF-Connecting-IP': '198.51.100.30', 'Origin': 'https://miutchat.pages.dev', 'Sec-Fetch-Site': 'same-origin' }, ...(method === 'POST' ? { body: '{}' } : {}) });
+    const res = await mw.onRequest(ctx);
+    assert.strictEqual(await res.text(), 'reached-handler');
+    return calls;
+  };
+  // Routes that write, cost a backend call or guard a secret use the global limiter exactly once.
+  for (const [route, method] of [['/api/analytics', 'POST'], ['/api/flag', 'POST'], ['/api/usage', 'POST'], ['/api/notify', 'POST'],
+                                 ['/api/expire-room', 'POST'], ['/api/canary', 'POST'], ['/api/cleanup', 'POST'], ['/api/shard-registry', 'POST']]) {
+    assert.strictEqual(await callsFor(route, method), 1, route);
+  }
+  // /api/rate-limit makes its own authoritative DO check in the handler, so the middleware must not ask the DO as well.
+  assert.strictEqual(await callsFor('/api/rate-limit', 'POST'), 0, 'rate-limit is counted in memory here; its handler calls the DO');
+  // Cheap reads that touch no storage and no secret stay in memory.
+  assert.strictEqual(await callsFor('/api/config', 'GET'), 0);
+  assert.strictEqual(await callsFor('/api/health', 'GET'), 0);
 });
 
 test('the bound KV is used for the ip salt when the dedicated one is missing', async () => {

@@ -50,27 +50,6 @@ test('a prefetched room snapshot skips the room read entirely; the member read s
   assert.deepEqual(f.log.filter(x => x.endsWith(':start')), ['member:start']);
 });
 
-test('a room discovered to be LEGACY re-issues the member read on the corrected path', async () => {
-  const f = fakeDb(); const win = { __miutIsLegacyRoom: () => legacy }; let legacy = false;
-  const run = make(win);
-  const p = run('code', f.db, 'uid', null);
-  await tick();
-  legacy = true;                                   // the room read (via db-manager's wrapper) just marked it legacy
-  f.pending.room[0].res(); await tick();
-  assert.equal(f.pending.member.length, 2, 'member read must be re-issued once the room is known to be legacy');
-  f.pending.member[0].res(); f.pending.member[1].res();
-  await p;
-});
-
-test('no re-issue when the legacy status was already known (or never changes)', async () => {
-  for (const known of [true, false]) {
-    const f = fakeDb(); const run = make({ __miutIsLegacyRoom: () => known });
-    const p = run('code', f.db, 'uid', null);
-    await tick(); f.pending.room[0].res(); f.pending.member[0].res(); await p;
-    assert.equal(f.pending.member.length, 1, 'legacy=' + known);
-  }
-});
-
 test('a failing member read never throws (resolves null); a failing room read propagates to the caller', async () => {
   const f = fakeDb(); const run = make({});
   const p = run('code', f.db, 'uid', null);

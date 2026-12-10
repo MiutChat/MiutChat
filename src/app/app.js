@@ -2054,8 +2054,8 @@ async function handleEnter() {
     let uid = _firstUid;
     _perfMark('auth');
     _log('log', `[MIUT handleEnter] room=${code} shard=${_dbName} uid=${uid} — reading room doc`);
-    // Room doc + member doc in ONE round trip. (This used to first call __miutResolveRoom — a full extra read of the
-    // room doc whose result was discarded — and then read the same doc again: 2 round trips and 2 billed reads.)
+    // Room doc + member doc in ONE round trip. (This used to first do a separate room read whose
+    // result was discarded and then read the same doc again: 2 round trips and 2 billed reads.)
     // A snapshot pre-read while the code was being typed (db-manager's prefetchRoom) saves a round trip; it is one-shot,
     // seconds-old at most, and everything below (blocked list, expiry, member state) still runs on it exactly as before.
     const _rm = await _readRoomAndMember(code, db, uid, window.takePrefetchSnap?.(code));
@@ -2332,12 +2332,8 @@ async function checkApprovalAndBoot(_retryCount) {
     }
 
     _splashStep('Connecting…', 'Still connecting — please hang on…');
-    const _wasLegacy = window.__miutIsLegacyRoom?.(state.roomCode) === true;
-    let _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
+    const _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
     const roomSnap = await db.collection('rooms').doc(state.roomCode).get();
-    if (!_wasLegacy && window.__miutIsLegacyRoom?.(state.roomCode) === true) {
-      _memberRead = db.collection('rooms').doc(state.roomCode).collection('members').doc(state.me.id).get().catch(() => null);
-    }
     _log('log', `[MIUT checkApprovalAndBoot] room=${state.roomCode} shard=${_dbName} uid=${_resumeUid} — room doc exists=${roomSnap.exists}`);
     if (roomSnap.exists) {
       // Same rule as a manual join: an expired room is deleted, not revived.
@@ -2720,7 +2716,7 @@ async function openMemberDetail(uid, m) {
     if (verifyBox && qrImg) {
       if (fp) {
         // Generated on-device (window.MiutQR) — never sent to a third-party QR service.
-        const _qr = window.MiutQR?.dataUrl(fp, { fg: '#091413', bg: '#ffffff' });
+        const _qr = _qrSrc(fp);
         if (_qr) { qrImg.src = _qr; verifyBox.style.display = ''; } else { verifyBox.style.display = 'none'; }
       } else {
         verifyBox.style.display = 'none';
@@ -4230,14 +4226,10 @@ function _requestServerExpire(code, mode) {
 /* ── Join speed helpers ─────────────────────────────────────────────────────
  * _readRoomAndMember: the room doc and the caller's own member doc are independent, so they are fetched in ONE round
  * trip instead of two. This is the pattern checkApprovalAndBoot (session resume) already used; handleEnter and
- * joinFromInvite were still doing it serially. If the room turns out to be a legacy (plaintext-id) room the member path
- * we guessed was wrong, so it is re-issued on the corrected path. `prefetched` = a snapshot read while the code was typed. */
+ * joinFromInvite were still doing it serially. `prefetched` = a snapshot read while the code was typed. */
 async function _readRoomAndMember(code, db, uid, prefetched) {
-  const legacyBefore = window.__miutIsLegacyRoom?.(code) === true;
-  const memberRef = () => db.collection('rooms').doc(code).collection('members').doc(uid);
-  let memberRead = memberRef().get().catch(() => null);
+  const memberRead = db.collection('rooms').doc(code).collection('members').doc(uid).get().catch(() => null);
   const roomSnap = prefetched || await db.collection('rooms').doc(code).get();
-  if (!legacyBefore && window.__miutIsLegacyRoom?.(code) === true) memberRead = memberRef().get().catch(() => null);
   return { roomSnap, memberRead };
 }
 
@@ -7169,6 +7161,11 @@ let _inviteTag = '';
 // begin with — see _detectInviteParam()/_scrubLegacyInvite().
 let _inviteTagStrict = false;
 
+/* One QR look for the whole app (invite sheet, share fallback, key fingerprint): teal modules on the dark surface.
+ * Generated on-device by window.MiutQR — the data never goes to a third-party QR service. Styled by .link-qr. */
+const _QR_FG = '#4ecdc4', _QR_BG = '#091413';
+function _qrSrc(data) { return window.MiutQR?.dataUrl(data, { fg: _QR_FG, bg: _QR_BG }) || ''; }
+
 async function shareRoomLink() {
   if (!state.roomCode) return;
   const base = window.location.origin + window.location.pathname.replace('index.html', '');
@@ -7185,35 +7182,7 @@ async function shareRoomLink() {
     }).catch(() => {});
     return;
   }
-  _showSharePopup(url);
-}
-
-function _showSharePopup(url) {
-  document.querySelectorAll('.share-popup').forEach(e => e.remove());
-  // Generated on-device. This used to be a request to api.qrserver.com, which handed the invite link and the user's IP to
-  // a third party every time the popup opened.
-  const qrUrl = window.MiutQR?.dataUrl(url, { fg: '#4ecdc4', bg: '#091413' }) || '';
-  const pop   = document.createElement('div');
-  pop.className = 'share-popup';
-  pop.innerHTML = `
-    <div class="share-popup-inner">
-      <div class="share-popup-title">Share Room</div>
-      ${qrUrl ? `<img src="${qrUrl}" alt="QR code" width="140" height="140" style="border-radius:10px;margin:10px auto;display:block"/>` : ''}
-      <div class="share-popup-note">Scan QR or copy link below</div>
-      <div class="share-popup-url">${esc(url.slice(0, 52))}…</div>
-      <button class="share-popup-copy btn-join" id="share-copy-btn">Copy Invite Link</button>
-      <button class="share-popup-close icon-btn" id="share-close-btn" style="position:absolute;top:10px;right:10px">
-        <svg viewBox="0 0 20 20" fill="none" width="16" height="16"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      </button>
-    </div>`;
-  document.body.appendChild(pop);
-  pop.querySelector('#share-copy-btn').addEventListener('click', () => {
-    const cb = () => { toast('Invite link copied!', 'Share code privately for security.', 'link'); pop.remove(); };
-    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(url).then(cb).catch(() => fbCopy(url, cb));
-    else fbCopy(url, cb);
-  });
-  pop.querySelector('#share-close-btn').addEventListener('click', () => pop.remove());
-  pop.addEventListener('click', e => { if (e.target === pop) pop.remove(); });
+  showLinkPanel();   // no native share sheet (desktop): the same invite sheet the 🔗 button opens
 }
 
 /** The apps an invite can be sent to, as plain links — no SDKs, no tracking, nothing is sent anywhere until the person taps
@@ -7301,7 +7270,7 @@ async function showLinkPanel() {
 
   const refresh = () => {
     urlInput.value = url;
-    qr.src = window.MiutQR?.dataUrl(url, { fg: '#4ecdc4', bg: '#091413' }) || '';
+    qr.src = _qrSrc(url);
     qr.style.display = qr.src ? '' : 'none';
     const targets = _shareTargets(url);
     for (const [id, a] of anchors) a.href = targets.find(t => t.id === id).href;

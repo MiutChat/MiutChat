@@ -260,7 +260,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .md-fingerprint{font-size:.68rem;letter-spacing:.5px;word-break:break-all;text-align:left;color:var(--teal)}
 .md-key-note{font-family:var(--fmono);font-size:.6rem;color:var(--text3);line-height:1.6;margin:0 0 18px}
 .md-key-verify{display:flex;gap:12px;align-items:center;margin:0 0 14px;padding:10px;border-radius:10px;background:var(--bg2)}
-.md-fingerprint-qr{flex-shrink:0;border-radius:6px;background:#fff;padding:4px}
+.md-fingerprint-qr{flex-shrink:0;display:block;width:120px;height:120px;border-radius:12px}
 .md-key-verify-hint{font-family:var(--fmono);font-size:.6rem;color:var(--text3);line-height:1.6}
 .md-actions{display:flex;flex-direction:column;gap:8px}
 .md-action-btn{width:100%;padding:12px 16px;border-radius:var(--r);background:transparent;border:1px solid var(--teal-b);color:var(--teal);font-family:var(--fui);font-size:.68rem;font-weight:700;letter-spacing:1.5px;cursor:pointer;transition:background var(--fast) ease,transform var(--fast) var(--spring)}
@@ -901,7 +901,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
   :root{--spring-soft:linear(0,.0085 1.5%,.0332 3%,.1196 6%,.3277 10.5%,.6074 15%,.8248 19%,.9609 23%,1.0147 27%,1.0234 31%,1.0161 35%,1.0062 40%,1.0007 46%,.9992 54%,1)}
 }
 .sidebar{background:#0e1a19}
-.modal-overlay,.share-popup{background:radial-gradient(120% 90% at 50% 36%,rgba(7,16,15,.8),rgba(0,0,0,.93))}
+.modal-overlay{background:radial-gradient(120% 90% at 50% 36%,rgba(7,16,15,.8),rgba(0,0,0,.93))}
 .modal-overlay{animation:scrim-in .26s ease both}
 @keyframes scrim-in{from{opacity:0}to{opacity:1}}
 @media (hover:hover) and (pointer:fine){
@@ -932,12 +932,12 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 @media (prefers-reduced-transparency:reduce){
   .sidebar,.msg-select-bar,
   .chat-header,.input-area,.modal,.modal-header,.toast,.mention-dropdown,
-  .msg-context-menu,.msg-action-strip,.attach-tabs,.share-popup-inner,
+  .msg-context-menu,.msg-action-strip,.attach-tabs,
   .chunk-retry,.media-fallback-dl,.media-fallback-retry,.ann-glass-pop{
     background:rgba(12,22,21,.97)!important;
     
   }
-  .modal-overlay,.share-popup{
+  .modal-overlay{
     background:rgba(4,9,9,.97)!important;
     
   }
@@ -954,11 +954,11 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
    prefers-reduced-transparency, plus the same motion reduction as prefers-reduced-motion.
    It lists the decorative glass surfaces by name and never touches #__ss_blur or
    [data-sensitive], which are privacy protections. */
-:root[data-lite] .sidebar,:root[data-lite] .msg-select-bar,:root[data-lite] .chat-header,:root[data-lite] .input-area,:root[data-lite] .modal,:root[data-lite] .modal-header,:root[data-lite] .toast,:root[data-lite] .mention-dropdown,:root[data-lite] .msg-context-menu,:root[data-lite] .msg-action-strip,:root[data-lite] .attach-tabs,:root[data-lite] .share-popup-inner,:root[data-lite] .chunk-retry,:root[data-lite] .media-fallback-dl,:root[data-lite] .media-fallback-retry,:root[data-lite] .ann-glass-pop{
+:root[data-lite] .sidebar,:root[data-lite] .msg-select-bar,:root[data-lite] .chat-header,:root[data-lite] .input-area,:root[data-lite] .modal,:root[data-lite] .modal-header,:root[data-lite] .toast,:root[data-lite] .mention-dropdown,:root[data-lite] .msg-context-menu,:root[data-lite] .msg-action-strip,:root[data-lite] .attach-tabs,:root[data-lite] .chunk-retry,:root[data-lite] .media-fallback-dl,:root[data-lite] .media-fallback-retry,:root[data-lite] .ann-glass-pop{
     background:rgba(12,22,21,.97)!important;
     
   }
-:root[data-lite] .modal-overlay,:root[data-lite] .share-popup{
+:root[data-lite] .modal-overlay{
     background:rgba(4,9,9,.97)!important;
     
   }
@@ -1003,42 +1003,6 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
   background:var(--d-dim);
   border-color:rgba(255,95,95,.3);
   animation:expiry-p .7s ease infinite;
-}
-
-/* ── QR / Share popup ─────────────────────────────────────────────── */
-.share-popup{
-  position:fixed;inset:0;z-index:5000;
-  background:rgba(0,0,0,.8);
-  display:flex;align-items:center;justify-content:center;padding:20px;
-  animation:glass-in .5s var(--spring-soft) both;
-}
-.share-popup-inner{
-  position:relative;
-  background:var(--glass2);
-  border:1px solid var(--border);
-  border-radius:22px;
-  padding:24px 22px 20px;
-  width:100%;max-width:280px;
-  text-align:center;
-  box-shadow:var(--sh-glass);
-  
-  
-  contain:layout style paint;
-}
-.share-popup-title{
-  font-family:var(--fui);font-size:.76rem;font-weight:700;
-  letter-spacing:3px;color:var(--text);margin-bottom:4px;
-}
-.share-popup-note{font-size:.63rem;color:var(--text2);margin-bottom:6px}
-.share-popup-url{
-  font-family:var(--fmono);font-size:.58rem;color:var(--teal);
-  background:var(--teal-dim);border:1px solid var(--teal-b);
-  border-radius:8px;padding:5px 10px;margin-bottom:14px;
-  word-break:break-all;
-}
-.share-popup-copy{
-  width:100%;padding:12px;font-size:.7rem;letter-spacing:2px;
-  border-radius:12px;margin-top:2px;
 }
 
 /* ── Invite link panel (🔗 button beside Share) ───────────────────── */

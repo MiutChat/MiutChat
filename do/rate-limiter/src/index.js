@@ -72,6 +72,6 @@ export class RateLimiter {
 
 export default {
   async fetch() {
-    return new Response('miut-rate-limiter-do: POST a Durable Object stub request, see functions/api/rate-limit.js and functions/_middleware.js', { status: 200 });
+    return new Response('miut: rate-limiter Durable Object worker. POST a Durable Object stub request, see functions/api/rate-limit.js and functions/_middleware.js', { status: 200 });
   },
 };

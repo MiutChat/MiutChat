@@ -28,4 +28,4 @@ id      = "f5973db3a599408ca5dbce63ed19487e"
 [[durable_objects.bindings]]
 name       = "MIUT_RL_DO"
 class_name = "RateLimiter"
-script_name = "miut-rate-limiter-do"
+script_name = "miut"

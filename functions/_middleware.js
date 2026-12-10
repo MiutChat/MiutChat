@@ -97,13 +97,21 @@ const MAINTENANCE_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="UT
 // of the numbers below when traffic is spread across isolates. That is fine as a first line of defence; for a hard
 // global cap add a Cloudflare WAF rate-limiting rule on /api/* as well. rate-limit.js (KV-backed, per action)
 // remains the stricter limiter for create/enter/send.
+//
+// Where the Durable Object (MIUT_RL_DO) is used. The DO is the only limiter that is global (one count per client across
+// every isolate), so every route that writes, costs a Firestore/KV/push call, or guards a secret goes through it. A
+// request costs ONE DO call: a rule marked `local: true` is counted in memory here instead, and only because something
+// else already gives the same protection, so no route loses a limit:
+//   /api/rate-limit  its own handler makes the authoritative DO check (per action: create/enter/send, and the strike
+//                    counter), so also asking the DO here would bill two DO requests for every chat message.
+//   /api/config, /api/health   static/cheap reads that touch no storage and no secret.
 //   API_RATE_LIMIT_DISABLED=1   switch the limiter off (e.g. when a WAF rule replaces it)
 //   API_RATE_LIMIT_MULT=2       scale every limit (0.1 .. 20)
 // burst = bucket size, perMin = sustained refill. Shared NATs (schools, mobile carriers) put many people behind
 // one IP, so the numbers are generous for normal use and only bite on scripted traffic.
 const API_LIMITS = [
   { p: '/api/shard-registry', m: '*',    name: 'registry',    burst: 40, perMin: 90 },
-  { p: '/api/rate-limit',     m: '*',    name: 'rate-limit',  burst: 40, perMin: 90 },
+  { p: '/api/rate-limit',     m: '*',    name: 'rate-limit',  burst: 40, perMin: 90, local: true },   // the handler makes the DO check
   { p: '/api/analytics',      m: 'POST', name: 'analytics-w', burst: 10, perMin: 20 },   // writes KV
   { p: '/api/analytics',      m: '*',    name: 'analytics-r', burst: 5,  perMin: 10 },   // admin read (Bearer secret)
   { p: '/api/flag',           m: 'POST', name: 'flag-w',      burst: 10, perMin: 20 },
@@ -115,8 +123,8 @@ const API_LIMITS = [
   { p: '/api/expire-room',    m: '*',    name: 'expire-room', burst: 5,  perMin: 10 },   // public; each call costs service-account reads
   { p: '/api/canary',         m: '*',    name: 'canary',      burst: 3,  perMin: 6  },   // writes KV (ban list)
   { p: '/api/csp-report',     m: '*',    name: 'csp',         burst: 10, perMin: 20 },
-  { p: '/api/config',         m: '*',    name: 'config',      burst: 30, perMin: 60 },
-  { p: '/api/health',         m: '*',    name: 'health',      burst: 20, perMin: 60 },
+  { p: '/api/config',         m: '*',    name: 'config',      burst: 30, perMin: 60, local: true },   // cheap read
+  { p: '/api/health',         m: '*',    name: 'health',      burst: 20, perMin: 60, local: true },   // cheap read
   { p: '/access',             m: '*',    name: 'admin-access', burst: 5, perMin: 6  },   // admin-secret endpoint: slows guessing
 ];
 const API_DEFAULT_LIMIT = { name: 'api-default', burst: 30, perMin: 60 };   // any /api/* route not listed above
@@ -177,7 +185,7 @@ async function apiRateLimit(request, path, env) {
   const perMin = rule.perMin * mult;
 
   let wait;
-  if (env?.MIUT_RL_DO) {
+  if (env?.MIUT_RL_DO && !rule.local) {
     try {
       wait = await _bucketViaDO(env, ipH, rule, burst, perMin);
     } catch (e) {

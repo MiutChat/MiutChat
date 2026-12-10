@@ -178,6 +178,18 @@ export async function onRequestPost(context) {
 
   if (action === 'strike' || action === 'strike-status') {
     const token = await ipToken(request, env);
+    // The middleware counts this route in memory only (see API_LIMITS), so a strike -- which writes KV -- gets its own
+    // global per-client cap from the Durable Object here. Fails open to the middleware's in-memory limit, never closed.
+    if (action === 'strike' && env.MIUT_RL_DO) {
+      let gate = null;
+      try { gate = await checkLimitViaDO(env.MIUT_RL_DO, token, 'strike', 30, 60000); } catch { /* DO down: keep the in-memory cap */ }
+      if (gate && gate.allowed === false) {
+        return new Response(JSON.stringify({ cooldown: Math.max(1, gate.retryAfter || 60) }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, gate.retryAfter || 60)), ...CORS },
+        });
+      }
+    }
     const out = await safetyStrike(env, token, action === 'strike');
     return new Response(JSON.stringify(out), {
       status: 200,

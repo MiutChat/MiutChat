@@ -29,7 +29,7 @@
  * sharding-how-it-works.md for the full setup walkthrough.
  *
  * DATA MODEL (two tiny collections, nothing else):
- *   bindings/{roomCode}     → { db: "miut-db1", expired?: true, expiredAt?: epochMs }
+ *   bindings/h_<hash>       → { db: "miut-db1", expired?: true, expiredAt?: epochMs }
  *   shardLoad/{shardName}   → { count: 12, degradedUntil: 0|epochMs,
  *                                 reads, writes, deletes, usageDay — see
  *                                 usage-store.js; written by client usage
@@ -265,75 +265,30 @@ const DEGRADED_MS = 8 * 3600 * 1000;
 // The hash is also a fixed-length, URL-safe id, which closes a path-injection hole: the old code put the raw room code
 // into the Firestore REST URL, so a code such as "../shardLoad/miut-db0" read other registry documents, and "?" or "#"
 // silently truncated the id so different rooms collided.
-// Legacy plaintext bindings are migrated lazily (a lookup that carries the plaintext code and finds an old document
-// copies it to the hashed id and deletes the old one) or all at once with the admin `migrate` action. Once migration is
-// done set REGISTRY_LEGACY=off and plaintext codes are never accepted again.
+// The registry only ever accepts the hash: a request that carries a plaintext room code is rejected.
 const CODE_HASH_RE   = /^[A-Za-z0-9_-]{43}$/;
-const LEGACY_CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{6,64}$/;      // same allowlist as the client
-const HASH_DOMAIN    = 'miut-room-v1\u0000';
 const _enc = new TextEncoder();
-const _b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const _hex    = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 
-async function codeHashOf(code) {
-  return _b64url(await crypto.subtle.digest('SHA-256', _enc.encode(HASH_DOMAIN + code)));
-}
 async function bindingIdOf(env, codeHash) {
   const pepper = env?.REGISTRY_PEPPER;
   if (!pepper) return 'h_' + codeHash;
   const key = await crypto.subtle.importKey('raw', _enc.encode(String(pepper)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return 'h_' + _hex(await crypto.subtle.sign('HMAC', key, _enc.encode(codeHash)));
 }
-const legacyEnabled = env => env?.REGISTRY_LEGACY === 'on';
 
-// body -> { id, codeHash, legacyCode } | { error }
+// body -> { id, codeHash } | { error }
 async function identify(body, env) {
-  let codeHash = body?.codeHash, legacyCode = null;
-  if (codeHash !== undefined) {
-    if (typeof codeHash !== 'string' || !CODE_HASH_RE.test(codeHash)) return { error: 'invalid codeHash' };
-  } else {
-    const rc = body?.roomCode;
-    if (!legacyEnabled(env) || typeof rc !== 'string' || !LEGACY_CODE_RE.test(rc) || rc === '.' || rc === '..') return { error: 'codeHash required' };
-    legacyCode = rc;
-    codeHash = await codeHashOf(rc);
-  }
-  return { id: await bindingIdOf(env, codeHash), codeHash, legacyCode };
+  const codeHash = body?.codeHash;
+  if (codeHash === undefined) return { error: 'codeHash required' };
+  if (typeof codeHash !== 'string' || !CODE_HASH_RE.test(codeHash)) return { error: 'invalid codeHash' };
+  return { id: await bindingIdOf(env, codeHash), codeHash };
 }
 
-async function restDeleteDoc(projectId, token, path) {
-  const res = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${path}`,
-    { method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` } }
-  );
-  if (!res.ok && res.status !== 404) throw new Error(`REST DELETE ${path} -> ${res.status}`);
-  if (res.ok) ledgerAdd('registry', 'registry', 0, 0, 1);
-}
-
-async function restListDocs(projectId, token, collection, pageSize, pageToken) {
-  const q = `pageSize=${pageSize}` + (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
-  const res = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${collection}?${q}`,
-    { headers: { 'Authorization': `Bearer ${token}` } }
-  );
-  if (!res.ok) throw new Error(`REST LIST ${collection} -> ${res.status}`);
-  const j = await res.json();
-  ledgerAdd('registry', 'registry', Math.max(1, (j.documents || []).length));
-  return { docs: (j.documents || []).map(d => ({ id: decodeURIComponent(d.name.split('/').pop()), data: decodeFields(d.fields) })), next: j.nextPageToken || null };
-}
-
-// Current binding for a room, migrating a legacy plaintext one on the way. -> { db } | null
+// Current binding for a room. -> { db } | null
 async function findBinding(projectId, token, ident, env, names) {
   const cur = await restGetDoc(projectId, token, `bindings/${ident.id}`);
-  if (cur?.db && names.has(cur.db)) return cur;
-  if (ident.legacyCode && legacyEnabled(env)) {
-    const oldPath = `bindings/${encodeURIComponent(ident.legacyCode)}`;
-    const old = await restGetDoc(projectId, token, oldPath).catch(() => null);
-    if (old?.db && names.has(old.db)) {
-      try { await restSetDoc(projectId, token, `bindings/${ident.id}`, { db: old.db, lastSeenAt: Date.now() }); await restDeleteDoc(projectId, token, oldPath); } catch { /* best effort: next lookup retries */ }
-      return { db: old.db };
-    }
-  }
-  return null;
+  return cur?.db && names.has(cur.db) ? cur : null;
 }
 
 // `bind` and `resolve{replace:true}` both let an unauthenticated caller who
@@ -371,7 +326,7 @@ function ctEq(a, b) {
 // unauthenticated and each call costs a Firestore REST read/write on the registry project. A copy of the bucket maths
 // lives here on purpose (importing a helper into Pages Functions is fine, but this file already keeps its
 // dependencies inline). KV is not used: 1,000 writes/day account-wide.
-const REG_LIMITS = { lookup: [40, 90], resolve: [10, 20], confirm: [10, 20], bind: [6, 10], expire: [6, 10], 'report-error': [3, 6], status: [6, 20], migrate: [10, 30] };
+const REG_LIMITS = { lookup: [40, 90], resolve: [10, 20], confirm: [10, 20], bind: [6, 10], expire: [6, 10], 'report-error': [3, 6], status: [6, 20] };
 const _regBuckets = new Map();
 function regTake(ip, action) {
   const [burst, perMin] = REG_LIMITS[action] || [6, 20];
@@ -410,9 +365,9 @@ async function handleGetLookup(request, env, waitUntil) {
   let token;
   try { token = await getFirebaseToken(apiKey); } catch (e) { return json({ error: 'registry auth failed: ' + e.message }, 502); }
   let rec;
-  try { rec = await findBinding(projectId, token, { id: await bindingIdOf(env, h), codeHash: h, legacyCode: null }, env, names); }
+  try { rec = await findBinding(projectId, token, { id: await bindingIdOf(env, h), codeHash: h }, env, names); }
   catch (e) { return json({ error: 'registry read failed: ' + e.message }, 502); }
-  if (!rec) return json({ found: false, legacy: legacyEnabled(env) });
+  if (!rec) return json({ found: false });
   const res = new Response(JSON.stringify({ db: rec.db, found: true, expired: !!rec.expired }), {
     status: 200, headers: { 'Content-Type': 'application/json;charset=UTF-8', 'Cache-Control': 'public, max-age=30, s-maxage=60' },
   });
@@ -461,8 +416,7 @@ export async function onRequest(ctx) {
       ctx.waitUntil ? ctx.waitUntil(touchSeen(projectId, token, ident.id)) : await touchSeen(projectId, token, ident.id);
       return json({ db: existing.db, found: true, expired: !!existing.expired });
     }
-    // `legacy` tells a hash-only client that retrying with the plaintext code can still find an old binding.
-    return json({ found: false, legacy: legacyEnabled(env) && !ident.legacyCode });
+    return json({ found: false });
   }
 
   // ── resolve: "which shard is this room on, or should a new one go to?" ──
@@ -623,29 +577,6 @@ export async function onRequest(ctx) {
       };
     }));
     return json({ shards: status });
-  }
-
-  // -- migrate: ONE-TIME admin action. Moves legacy plaintext bindings to hashed ids (up to 100 per call).
-  //    curl -X POST /api/shard-registry -H "Authorization: Bearer $ADMIN_ACCESS" -d '{"action":"migrate"}'
-  //    Repeat with {"action":"migrate","pageToken":"<nextPageToken>"} until nextPageToken is null, then set REGISTRY_LEGACY=off.
-  if (action === 'migrate') {
-    const secret = env?.ADMIN_ACCESS || '';
-    if (!secret || !ctEq(request.headers.get('Authorization') || '', 'Bearer ' + secret)) return json({ error: 'unauthorized' }, 401);
-    let page;
-    try { page = await restListDocs(projectId, token, 'bindings', 100, typeof body?.pageToken === 'string' ? body.pageToken : null); }
-    catch (e) { return json({ error: 'list failed: ' + e.message }, 502); }
-    let migrated = 0, skipped = 0, alreadyHashed = 0;
-    for (const d of page.docs) {
-      if (d.id.startsWith('h_')) { alreadyHashed++; continue; }
-      if (!d.data?.db || !names.has(d.data.db) || !LEGACY_CODE_RE.test(d.id)) { skipped++; continue; }
-      try {
-        const id = await bindingIdOf(env, await codeHashOf(d.id));
-        await restCreateDocIfAbsent(projectId, token, `bindings/${id}`, { db: d.data.db });
-        await restDeleteDoc(projectId, token, `bindings/${encodeURIComponent(d.id)}`);
-        migrated++;
-      } catch { skipped++; }
-    }
-    return json({ migrated, skipped, alreadyHashed, nextPageToken: page.next });
   }
 
   return json({ error: 'unknown action' }, 400);

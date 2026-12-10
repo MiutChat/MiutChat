@@ -64,15 +64,10 @@ function _ridSha256(msg) {
 
 const _ridCache = new Map();
 const _ridKnown = new Set();
-const _legacyRooms = new Set();
-const _legacyIds = new Set();
-const _LEGACY_KEY = 'miut_legacy_rooms';
-const _LEGACY_MAX = 200;
 
-try {
-  const saved = JSON.parse(localStorage.getItem(_LEGACY_KEY) || '[]');
-  if (Array.isArray(saved)) for (const id of saved) if (typeof id === 'string') _legacyIds.add(id);
-} catch {}
+// Rooms from before hashed ids kept their plaintext code as the document id. None are left, so the old fallback read
+// (which sent the plaintext code to Firestore) is gone. Drop the marker list the old code kept in localStorage.
+try { localStorage.removeItem('miut_legacy_rooms'); } catch {}
 
 function roomHashId(code) {
   const s = String(code);
@@ -88,49 +83,20 @@ function roomHashId(code) {
   return id;
 }
 
+// A hashed id passes through unchanged; anything else is a room code and gets hashed.
 function roomDocId(code) {
   const s = String(code);
-  if (_ridKnown.has(s) || _legacyRooms.has(s)) return s;
-  const id = roomHashId(s);
-  if (_legacyIds.has(id)) { _legacyRooms.add(s); return s; }
-  return id;
-}
-
-function markLegacy(code) {
-  const s = String(code);
-  _legacyRooms.add(s);
-  const id = roomHashId(s);
-  if (_legacyIds.has(id)) return;
-  _legacyIds.add(id);
-  while (_legacyIds.size > _LEGACY_MAX) _legacyIds.delete(_legacyIds.values().next().value);
-  try { localStorage.setItem(_LEGACY_KEY, JSON.stringify([..._legacyIds])); } catch {}
+  return _ridKnown.has(s) ? s : roomHashId(s);
 }
 
 function installRoomIds(fs) {
   if (!fs || fs.__miutRoomIds) return fs;
   const col = fs.collection.bind(fs);
-  const rawDoc = id => col('rooms').doc(id);
   fs.collection = function (path) {
     const c = col(path);
     if (path === 'rooms') {
       const doc = c.doc.bind(c);
-      c.doc = id => {
-        if (id === undefined) return doc();
-        const code = String(id);
-        const ref = doc(roomDocId(code));
-        if (typeof ref.get !== 'function' || _ridKnown.has(code) || _legacyRooms.has(code)) return ref;
-        const currentGet = ref.get.bind(ref);
-        ref.get = async opts => {
-          const snap = await currentGet(opts);
-          if (snap.exists || _legacyRooms.has(code)) return snap;
-          let old;
-          try { old = await rawDoc(code).get(opts); } catch { return snap; }
-          if (!old.exists) return snap;
-          markLegacy(code);
-          return old;
-        };
-        return ref;
-      };
+      c.doc = id => (id === undefined ? doc() : doc(roomDocId(String(id))));
     }
     return c;
   };
@@ -138,19 +104,9 @@ function installRoomIds(fs) {
   return fs;
 }
 
-async function resolveRoom(fs, code) {
-  const s = String(code);
-  if (!_legacyRooms.has(s)) {
-    try { await fs.collection('rooms').doc(s).get(); } catch {}
-  }
-  return _legacyRooms.has(s);
-}
-
 window.__miutRoomDocId = roomDocId;
 window.__miutRoomHashId = roomHashId;
 window.__miutInstallRoomIds = installRoomIds;
-window.__miutResolveRoom = resolveRoom;
-window.__miutIsLegacyRoom = code => _legacyRooms.has(String(code));
 /* ROOM-ID-END */
 
 /**
@@ -970,7 +926,7 @@ async function _roomHash(code) {
 
 /* Read-only "which shard is this room on". Uses a cacheable GET keyed by the hash: the Cloudflare edge keeps positive
  * answers for a minute, so a second person joining the same room skips the registry's Firestore read entirely.
- * opts.noLegacy: speculative callers (prefetch) must never fall back to sending the plaintext code. */
+ * opts.prefetch: speculative caller, sent at low priority. The lookup only ever carries the hash. */
 async function _registryLookup(roomCode, opts = {}) {
   const h = await _roomHash(roomCode);
   const controller = new AbortController();
@@ -978,18 +934,10 @@ async function _registryLookup(roomCode, opts = {}) {
   if (opts.signal) { if (opts.signal.aborted) controller.abort(); else opts.signal.addEventListener('abort', () => controller.abort(), { once: true }); }
   let data;
   try {
-    const res = await fetch('/api/shard-registry?h=' + h + (opts.fresh ? '&fresh=1' : ''), { credentials: 'same-origin', signal: controller.signal, ...(opts.noLegacy ? { priority: 'low' } : {}) });
+    const res = await fetch('/api/shard-registry?h=' + h + (opts.fresh ? '&fresh=1' : ''), { credentials: 'same-origin', signal: controller.signal, ...(opts.prefetch ? { priority: 'low' } : {}) });
     if (!res.ok) throw new Error('shard-registry HTTP ' + res.status);
     data = await res.json();
   } finally { clearTimeout(timer); }
-  if (data && data.found === false && data.legacy === true && !opts.noLegacy) {
-    try {
-      const retry = await _registryCall({ action: 'lookup', roomCode }, 2500, opts.signal);
-      if (retry) data = retry;
-    } catch (e) {
-      _dbg('legacy registry lookup failed, keeping the hash-only answer:', e?.message || e);
-    }
-  }
   return data;
 }
 
@@ -1545,7 +1493,7 @@ window.getDbForCreate = getDbForCreate;
  *
  * Safeguards: only valid codes of 6+ chars; one lookup in flight (single-flight, same string = no duplicate); a newer
  * string aborts the stale request; at most 6 lookups/minute; not in background tabs or with Save-Data; never sends the
- * plaintext code (hash-only, no legacy fallback); a prefetch is only a hint -- handleEnter still verifies the room doc,
+ * plaintext code (hash-only); a prefetch is only a hint -- handleEnter still verifies the room doc,
  * blocked list and expiry itself, and every write is still enforced by the Firestore rules. */
 const _PF_TTL_MS = 60000, _PF_NEG_MS = 10000, _PF_SNAP_TTL_MS = 12000, _PF_MAX_PER_MIN = 6;
 const _PF_CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{6,64}$/;
@@ -1597,7 +1545,7 @@ window.prefetchRoom = async function (rawCode) {
   try {
     await _loadConfig();
     if (!_ACTIVE_DBS.length || ctrl.signal.aborted) return;
-    const data = await _registryLookup(code, { signal: ctrl.signal, noLegacy: true });
+    const data = await _registryLookup(code, { signal: ctrl.signal, prefetch: true });
     if (ctrl.signal.aborted) return;
     if (!data?.found || !_ACTIVE_DBS.some(d => d.name === data.db)) { _pf.set(code, { at: Date.now(), found: false }); _pfPrune(_pf, 50); return; }
     _pf.set(code, { at: Date.now(), found: true, db: data.db, expired: !!data.expired });
