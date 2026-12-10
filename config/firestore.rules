@@ -2,6 +2,13 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Rooms exist ONLY under their hashed id: 'r' + 43 base64url characters (see roomHashId in src/core/db-manager.js).
+    // A plaintext room code is never a valid document id, so no client -- including an old cached one -- can create a
+    // room, a member, a message or an audit entry under the code people type.
+    function isHashedRoomId(id) {
+      return id.matches('^r[A-Za-z0-9_-]{43}$');
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
@@ -181,7 +188,7 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && request.resource.data.keys().hasOnly(['roomCode','rating','tags','comment','appVersion','createdAt'])
         && request.resource.data.roomCode is string
-        && request.resource.data.roomCode.size() > 0 && request.resource.data.roomCode.size() <= 64
+        && isHashedRoomId(request.resource.data.roomCode)
         && request.resource.data.rating is int
         && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
         && request.resource.data.comment is string
@@ -220,6 +227,7 @@ service cloud.firestore {
       allow list: if false;
 
       allow create: if isSignedIn()
+        && isHashedRoomId(roomCode)
         && request.resource.data.creatorId == request.auth.uid
         && request.resource.data.keys().hasAll(['creatorId','createdAt'])
         && request.resource.data.createdAt == request.time
@@ -255,7 +263,8 @@ service cloud.firestore {
       match /messages/{msgId} {
         allow read: if isApprovedMember(roomCode);
 
-        allow create: if isApprovedMember(roomCode)
+        allow create: if isHashedRoomId(roomCode)
+          && isApprovedMember(roomCode)
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.keys().hasAll(['senderId','createdAt'])
           && request.resource.data.createdAt == request.time
@@ -296,6 +305,7 @@ service cloud.firestore {
         allow read: if isSignedIn() && (request.auth.uid == memberId || isApprovedMember(roomCode));
 
         allow create: if isSignedIn()
+          && isHashedRoomId(roomCode)
           && request.auth.uid == memberId
           && !(request.auth.uid in roomData(roomCode).get('blockedUsers', []))
           && request.resource.data.keys().hasOnly(['name','color','online','lastSeen','joinedAt','pubKey','role','approved'])
@@ -371,7 +381,8 @@ service cloud.firestore {
       match /auditLog/{entryId} {
         allow read: if isRoomManager(roomCode);
 
-        allow create: if request.resource.data.actorUid == request.auth.uid
+        allow create: if isHashedRoomId(roomCode)
+          && request.resource.data.actorUid == request.auth.uid
           && request.resource.data.createdAt == request.time
           && (
             // Structured moderation actions — manager-only, unchanged from

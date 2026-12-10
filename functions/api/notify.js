@@ -62,6 +62,7 @@
 import { ledgerAdd } from '../_lib/usage-ledger.js';
 import { getAccessTokenCached } from '../_lib/firebase-admin.js';
 import { isAllowedPushEndpoint } from '../_lib/push-endpoint.js';
+import { isRoomId } from '../_lib/room-id.js';
 
 // Deliberately EMPTY (was `Access-Control-Allow-Origin: *`): the app only calls this same-origin, and _lib/origin-guard.js
 // refuses cross-origin requests before they get here.
@@ -333,13 +334,13 @@ export async function onRequest(ctx) {
 
   let body;
   try { body = await request.json(); } catch { body = {}; }
-  const roomCode   = String(body.roomCode   || '').slice(0, 64);
+  const roomCode   = String(body.roomCode   || '');
   const shard      = String(body.shard      || 'miut-db0').slice(0, 32);
   const senderId   = String(body.senderId   || '').slice(0, 128);
   const senderName = String(body.senderName || '').slice(0, 64);
   const type       = EVENT_TYPES.has(body.type) ? body.type : 'message';
 
-  if (!roomCode || !senderId) return reply({ error: 'roomCode and senderId required' }, 400);
+  if (!isRoomId(roomCode) || !senderId) return reply({ error: 'roomCode (hashed room id) and senderId required' }, 400);
 
   try {
     return reply(await runNotify(env, { roomCode, shard, type, senderId, senderName, indexCount: 'indexCount' in body ? (Number.isInteger(body.indexCount) && body.indexCount >= 0 ? body.indexCount : null) : undefined }));

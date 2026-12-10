@@ -550,6 +550,15 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .media-viewer{position:fixed;inset:0;z-index:5000;background:rgba(0,0,0,.96);display:flex;align-items:center;justify-content:center;padding:20px;animation:viewer-in var(--med) ease both}
 @keyframes viewer-in{from{opacity:0}to{opacity:1}}
 .media-viewer img,.media-viewer video{max-width:100%;max-height:90vh;border-radius:12px;object-fit:contain;animation:viewer-c var(--med) var(--spring) both}
+/* The picture is moved and scaled by script while zoomed. 'backwards' keeps the open animation from holding the transform
+   afterwards (an animation's end value would override the inline transform). */
+.media-viewer img{animation:viewer-c var(--med) var(--spring) backwards;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;transform-origin:center center;will-change:transform;cursor:zoom-in}
+.media-viewer img.mv-zoomed{cursor:grab}
+.media-viewer.mv-is-img{touch-action:none;overflow:hidden}
+.mv-zoom{position:absolute;bottom:calc(20px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);display:none;gap:10px;z-index:1}
+.media-viewer.mv-is-img .mv-zoom{display:flex}
+.mv-zoom button{width:44px;height:44px;border-radius:50%;background:var(--surf2);border:1px solid var(--border);color:var(--text);font-size:1.3rem;line-height:1;cursor:pointer}
+.mv-zoom button:hover,.mv-zoom button:focus-visible{border-color:var(--teal);outline:none}
 @keyframes viewer-c{from{transform:scale(.88);opacity:0}to{transform:none;opacity:1}}
 .mv-close{position:absolute;top:16px;right:16px;width:40px;height:40px;background:var(--surf2);border:1px solid var(--border);border-radius:50%;display:flex;align-items:center;justify-content:center;color:var(--text);cursor:pointer;z-index:1;transition:background-color var(--fast) ease,color var(--fast) ease,border-color var(--fast) ease,opacity var(--fast) ease,box-shadow var(--fast) ease,transform var(--fast) var(--spring)}
 .mv-close:hover{background:var(--danger);border-color:var(--danger);color:#fff;transform:scale(1.1)}
@@ -1006,11 +1015,8 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
 }
 
 /* ── Invite link panel (🔗 button beside Share) ───────────────────── */
-.link-sheet{position:fixed;inset:0;z-index:5000;background:rgba(0,0,0,.82);display:flex;align-items:flex-end;justify-content:center;animation:glass-in .3s var(--spring-soft) both}
-.link-sheet-inner{position:relative;width:100%;max-width:400px;max-height:92vh;overflow-y:auto;overscroll-behavior:contain;background:var(--glass2);border:1px solid var(--border);border-radius:22px 22px 0 0;padding:20px 20px calc(24px + env(safe-area-inset-bottom,0px));box-shadow:var(--sh-glass)}
-@media (min-width:560px){.link-sheet{align-items:center;padding:20px}.link-sheet-inner{border-radius:22px}}
-.link-sheet-title{font-family:var(--fui);font-size:.76rem;font-weight:700;letter-spacing:3px;color:var(--text);margin:0 44px 14px 0}
-.link-sheet-close{position:absolute;top:10px;right:10px}
+.link-sheet{z-index:5000}   /* the look is the standard .modal-overlay / .modal; this only keeps it above the page and below the confirm dialog (9999) */
+.link-sheet-inner{max-height:92vh;overscroll-behavior:contain}
 .link-qr{display:block;width:150px;height:150px;border-radius:12px;margin:0 auto 6px}
 .link-note{font-size:.62rem;color:var(--text2);text-align:center;margin:0 0 12px;line-height:1.5}
 .link-row{display:flex;gap:8px;align-items:stretch}

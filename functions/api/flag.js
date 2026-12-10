@@ -1,6 +1,7 @@
 'use strict';
 
 import { ipToken, kvOf } from '../_lib/ip-token.js';
+import { isRoomId } from '../_lib/room-id.js';
 
 const CATEGORIES = ['child-safety', 'threat', 'hate', 'illegal'];
 const SENSITIVE = new Set(['child-safety', 'threat']);
@@ -36,7 +37,7 @@ export async function onRequest(context) {
 
   if (request.method === 'GET') {
     const room = new URL(request.url).searchParams.get('room') || '';
-    if (!ID_RE.test(room)) return json({ error: 'bad_room' }, 400);
+    if (!isRoomId(room)) return json({ error: 'bad_room' }, 400);   // hashed room id only
     return json({ hidden: await readJson(kv, `rh:${room}`, []) });
   }
 
@@ -48,7 +49,7 @@ export async function onRequest(context) {
   const docId = String(body?.docId || '');
   const category = String(body?.category || '');
   const from = String(body?.from || '');
-  if (!ID_RE.test(roomId) || !ID_RE.test(docId) || !CATEGORIES.includes(category) || !from || from.length > 128) {
+  if (!isRoomId(roomId) || !ID_RE.test(docId) || !CATEGORIES.includes(category) || !from || from.length > 128) {
     return json({ error: 'bad_request' }, 400);
   }
 

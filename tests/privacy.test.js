@@ -137,7 +137,7 @@ const post = (ip, body) => new Request('https://x.test/api/x', {
 test('automatic flags hide a message only after enough distinct apps flag it, without any content', async () => {
   const mod = await loadFn('flag.js');
   const env = { MIUT_RL: fakeKv() };
-  const base = { roomId: 'rRoomHash12345', docId: 'doc123456', category: 'hate' };
+  const base = { roomId: 'rCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC3', docId: 'doc123456', category: 'hate' };
   const call = (ip, from, extra = {}) => mod.onRequest({ request: post(ip, { ...base, from, ...extra }), env }).then(r => r.json());
 
   // Reporters can never outnumber IPs (an IP that already voted adds nothing, however many identities it invents), so the
@@ -150,7 +150,7 @@ test('automatic flags hide a message only after enough distinct apps flag it, wi
   const final = await call('198.51.100.3', 'zzflagger-echo');
   assert.strictEqual(final.hidden, true);
 
-  const listRes = await mod.onRequest({ request: new Request('https://x.test/api/flag?room=rRoomHash12345'), env });
+  const listRes = await mod.onRequest({ request: new Request('https://x.test/api/flag?room=rCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC3'), env });
   assert.deepStrictEqual((await listRes.json()).hidden, ['doc123456']);
 
   const stored = JSON.stringify([...env.MIUT_RL.m.entries()]);
@@ -279,6 +279,40 @@ test('a room is only ever addressed by its hashed id; the plaintext code is neve
   assert.strictEqual(roomDocId(roomHashId(code)), roomHashId(code), 'a hashed id passes through unchanged');
   assert.strictEqual(fsx.collection('rooms').doc(code).collection('members').doc('u1').path, 'rooms/' + roomHashId(code) + '/members/u1');
   assert.match(roomHashId(code), /^r[A-Za-z0-9_-]{43}$/);
+});
+
+test('every API that takes a room id accepts only the hashed id, and the rules refuse any other', async () => {
+  const HASHED = 'rCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC3', PLAIN = 'my secret room code';
+  const roomId = (await import(path.join(root, 'functions/_lib/room-id.js'))).isRoomId;
+  assert.strictEqual(roomId(HASHED), true);
+  for (const bad of [PLAIN, 'ROOM123456', 'r' + 'A'.repeat(20), 'r' + 'A'.repeat(44), '', 'x' + 'A'.repeat(43), null, undefined, 42]) assert.strictEqual(roomId(bad), false, String(bad));
+  // flag
+  const flag = await loadFn('flag.js');
+  const fkv = fakeKv();
+  const send = (roomIdValue) => flag.onRequest({ env: { MIUT_RL: fkv }, request: post('198.51.100.9', { roomId: roomIdValue, docId: 'doc123456', category: 'hate', from: 'zzflagger-one' }) }).then(r => r.status);
+  assert.strictEqual(await send(PLAIN), 400);
+  assert.strictEqual(await send(HASHED), 200);
+  const getRoom = r => flag.onRequest({ env: { MIUT_RL: fkv }, request: new Request('https://miutchat.pages.dev/api/flag?room=' + encodeURIComponent(r), { headers: { 'CF-Connecting-IP': '198.51.100.9' } }) }).then(x => x.status);
+  assert.strictEqual(await getRoom(PLAIN), 400);
+  assert.strictEqual(await getRoom(HASHED), 200);
+  // notify + expire-room reject before touching any backend (no shard is configured here, so a 400 can only come from validation)
+  const post2 = (file, body) => loadFn(file).then(m => (m.onRequestPost || m.onRequest)({ env: {}, request: new Request('https://miutchat.pages.dev/api/' + file.replace('.js', ''), { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://miutchat.pages.dev' }, body: JSON.stringify(body) }) })).then(r => r.status);
+  assert.strictEqual(await post2('notify.js', { roomCode: PLAIN, senderId: 'u1234567' }), 400);
+  assert.strictEqual(await post2('expire-room.js', { code: PLAIN }), 400);
+  assert.notStrictEqual(await post2('expire-room.js', { code: HASHED }), 400);
+  // Firestore rules: every create path under /rooms and the feedback doc require the hashed id
+  const rules = fs.readFileSync(path.join(root, 'config/firestore.rules'), 'utf8');
+  assert.match(rules, /function isHashedRoomId\(id\)\s*\{\s*return id\.matches\('\^r\[A-Za-z0-9_-\]\{43\}\$'\);/);
+  assert.ok((rules.match(/isHashedRoomId\(roomCode\)/g) || []).length >= 4, 'room, members, messages and auditLog creates');
+  assert.match(rules, /isHashedRoomId\(request\.resource\.data\.roomCode\)/, 'feedback stores the hash only');
+  // the client sends the hash to feedback, not the typed code
+  assert.match(fs.readFileSync(path.join(root, 'src/app/lazy/feedback.js'), 'utf8'), /roomCode: _rid/);
+});
+
+test('scripts/room-hash.js prints exactly the id the app uses, so a room can be found from its code without storing the code', async () => {
+  const { roomHashId: cli } = await import(path.join(root, 'scripts/room-hash.js'));
+  const { roomHashId: app } = loadRoomId();
+  for (const code of ['abcdef', 'KAHITANO#1999!', 'with space 42', 'ünïcödé-codé']) assert.strictEqual(cli(code), app(code), code);
 });
 
 test('no plaintext-room fallback remains in the client, the registry or the config', () => {

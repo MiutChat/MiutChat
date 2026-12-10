@@ -26,10 +26,10 @@
  */
 
 import { recordEvents } from '../_lib/analytics-store.js';
+import { isRoomId } from '../_lib/room-id.js';
 import { Budget, BudgetExceeded, discoverAdminShards, makeClient, deletionBlocker, wipeRoom } from '../_lib/firebase-admin.js';
 
 const ALLOWED_ORIGINS_DEFAULT = ['https://miutchat.pages.dev'];
-const CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{6,64}$/;
 
 function getCorsHeaders(request, env = {}) {
   const origin = request.headers.get('Origin') || '';
@@ -62,7 +62,7 @@ export async function onRequestPost(context) {
   try { body = await request.json(); } catch { return json({ error: 'bad_request' }, 400, CORS); }
   const code = String(body?.code || '').trim();
   const mode = body?.mode === 'empty' ? 'empty' : 'expired';
-  if (!CODE_RE.test(code)) return json({ error: 'bad_code' }, 400, CORS);
+  if (!isRoomId(code)) return json({ error: 'bad_code' }, 400, CORS);   // the hashed room id, never the plaintext code
 
   const shards = discoverAdminShards(env || {});
   if (!shards.length) return json({ error: 'not_configured' }, 501, CORS);

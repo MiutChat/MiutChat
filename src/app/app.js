@@ -4985,7 +4985,19 @@ window.addEventListener('beforeunload', () => {
 });
 
 
+/* Single-flight send. The text is only cleared from the box after several awaits (moderation, hooks), so a second trigger
+ * in that window -- a touchstart AND the click that follows it, Enter fired twice by a mobile keyboard, a double tap --
+ * used to read the same text and write the same message twice. While one send is between "pressed" and "bubble on screen"
+ * every further trigger is ignored; the text is still in the box if it was dropped, so nothing is lost. */
+let _sendBusy = false;
 async function sendMessage() {
+  if (_sendBusy) return;
+  _sendBusy = true;
+  try { await _sendMessageOnce(); }
+  finally { _sendBusy = false; }
+}
+
+async function _sendMessageOnce() {
   if (_editingDocId) { submitEdit().catch(() => {}); return; }
   if (!checkSendRateLimit()) return;
 
@@ -5209,6 +5221,7 @@ function _retrySendFailed(localId) {
     })
     .catch(e => _handleSendFailure(localId, state.roomCode, e));
 }
+const _sysRecent = new Map();   // room|uid|text -> last time it was sent
 async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
   // Optional overrides let callers running after global `state` has been
   // cleared (e.g. background leave-room cleanup) still send correctly —
@@ -5216,6 +5229,12 @@ async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
   const _roomCode = roomCodeOverride || state.roomCode;
   const _me       = meOverride || state.me;
   if (!_roomCode || !_me?.id) return;
+  // The same notice for the same person in the same room within a few seconds is one event reported twice (a double
+  // tap, a retried handler), not two events.
+  const _sysKey = _roomCode + '\u0000' + _me.id + '\u0000' + text, _sysNow = Date.now();
+  if (_sysNow - (_sysRecent.get(_sysKey) || 0) < 5000) return;
+  _sysRecent.set(_sysKey, _sysNow);
+  if (_sysRecent.size > 50) for (const [k, t] of _sysRecent) if (_sysNow - t > 5000) _sysRecent.delete(k);
   const _sts  = Date.now();
   const _senc = await enc(text, _roomCode, _me.id);
   // senderId required by Firestore rules (hasAll check on messages create)
@@ -5622,7 +5641,24 @@ function _scheduleDecryptRetry(wrap, data, docId, onHealed) {
   setTimeout(tryOnce, _DECRYPT_RETRY_DELAYS_MS[0]);
 }
 
+/* A document is drawn once. Several paths can reach the same doc (cache, history, live listener, optimistic send,
+ * re-subscribe after an error); each is guarded by _renderedIds, but those checks happen before an await and a few
+ * paths set the id only after it, so two of them could still both draw it. This is the last line: if a bubble for
+ * this document id is already on screen, or is being drawn right now, do nothing. */
+const _renderInFlight = new Set();
 export async function renderMsg(data, docId, insertBeforeEl) {
+  const id = docId ? String(docId) : '';
+  const isPiece = !data?._assembled && (data?.type === 'chunk' || (data?.groupId && data?.chunkOf > 1));
+  if (!id || id.startsWith('local_') || isPiece) return _renderMsgImpl(data, docId, insertBeforeEl);
+  if (_renderInFlight.has(id)) return;
+  const area = $('messages-area');
+  if (area && area.querySelector(`[data-doc-id="${CSS.escape(id)}"]`)) return;
+  _renderInFlight.add(id);
+  try { return await _renderMsgImpl(data, docId, insertBeforeEl); }
+  finally { _renderInFlight.delete(id); }
+}
+
+async function _renderMsgImpl(data, docId, insertBeforeEl) {
   if (data?.readBy && state.me?.id && data.readBy[state.me.id]) _ackedIds.add(docId);
   const area = $('messages-area'); if (!area) return;
 
@@ -7218,12 +7254,16 @@ async function showLinkPanel() {
     else fbCopy(text, ok);
   };
 
-  const root = mk('div', 'link-sheet');
+  // Built from the app's standard modal parts (.modal-overlay > .modal > .modal-header + .modal-body), so it looks and
+  // behaves like every other dialog; .link-sheet / .link-sheet-inner only add what is specific to this one.
+  const root = mk('div', 'modal-overlay link-sheet');
   root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', 'Invite link');
-  const box = mk('div', 'link-sheet-inner');
-
-  const closeBtn = mk('button', 'link-sheet-close icon-btn'); closeBtn.type = 'button'; closeBtn.setAttribute('aria-label', 'Close');
-  closeBtn.innerHTML = '<svg viewBox="0 0 20 20" fill="none" width="16" height="16" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+  const box = mk('div', 'modal link-sheet-inner');
+  const header = mk('div', 'modal-header');
+  const closeBtn = mk('button', 'icon-btn'); closeBtn.type = 'button'; closeBtn.setAttribute('aria-label', 'Close');
+  closeBtn.innerHTML = '<svg viewBox="0 0 20 20" fill="none" width="16" height="16" aria-hidden="true"><path d="M15 5L5 15M5 5l10 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  header.append(mk('h3', null, 'INVITE LINK'), closeBtn);
+  const body = mk('div', 'modal-body');
 
   // QR + link
   const qr = mk('img', 'link-qr'); qr.alt = 'QR code for the invite link'; qr.width = 150; qr.height = 150;
@@ -7263,8 +7303,8 @@ async function showLinkPanel() {
     : 'Only room admins can reset the invite link.');
   const status = mk('p', 'link-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
 
-  box.append(closeBtn, mk('div', 'link-sheet-title', 'INVITE LINK'), qr, qrNote, row,
-             appsTitle, apps, codeTitle, codeBtn, codeFine, revTitle, resetBtn, revFine, status);
+  body.append(qr, qrNote, row, appsTitle, apps, codeTitle, codeBtn, codeFine, revTitle, resetBtn, revFine, status);
+  box.append(header, body);
   root.appendChild(box);
   document.body.appendChild(root);
 
@@ -7549,7 +7589,15 @@ async function _handoffAdminRole(roomCodeOverride, meOverride) {
   } catch {}
 }
 
+let _logoutBusy = false;
 async function handleLogout() {
+  if (_logoutBusy) return;   // a double tap would otherwise run the whole leave flow, and its "left the room" notice, twice
+  _logoutBusy = true;
+  try { await _handleLogoutOnce(); }
+  finally { _logoutBusy = false; }
+}
+
+async function _handleLogoutOnce() {
   // Note: this only warns about expiry if leaving would empty the room —
   // if others are still online, the room stays alive regardless of the
   // expiry setting (expiry only counts once everyone has left).
@@ -7987,9 +8035,14 @@ export function updateActionBtn() {
 function setupActionBtn() {
   const btn = $('send-btn');
   if (!btn) return;
-  btn.addEventListener('click', () => { sendMessage(); });
+  let _lastTouchSend = 0;
+  btn.addEventListener('click', () => {
+    if (Date.now() - _lastTouchSend < 800) return;   // the click a browser synthesizes after the touch we already handled
+    sendMessage();
+  });
   btn.addEventListener('touchstart', e => {
     e.preventDefault();
+    _lastTouchSend = Date.now();
     sendMessage();
   }, { passive: false });
 }
@@ -8474,7 +8527,14 @@ function _wireAllHandlers() {
   if (installBtn) installBtn.addEventListener('click', () => triggerPWAInstall());
 
   // ── Media viewer ──────────────────────────────────────────────────────────────
-  on('media-viewer', 'click', () => _loadFileTransfer.peek()?.closeMediaViewer());
+  on('media-viewer', 'click', e => {
+    // Only the backdrop and the close button close it. A tap on the picture or the zoom buttons must not, and neither
+    // must the click that ends a pinch / drag / double-tap.
+    if (e.target.closest('#mv-img, #mv-video, .mv-zoom')) return;
+    const ft = _loadFileTransfer.peek();
+    if (ft?.viewerGestureActive?.()) return;
+    ft?.closeMediaViewer();
+  });
 
   // ── Post-leave feedback modal ────────────────────────────────────────────────
   on('btn-report-problem', 'click', () => openLiveReportModal());

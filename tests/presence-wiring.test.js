@@ -42,7 +42,7 @@ test('a failed or slow presence read when leaving falls back to the live count',
   const reader = fn('async function _liveOthersCount');
   assert.ok(reader.includes('return null;'));
   assert.ok(reader.includes('2500'));
-  const leave = fn('async function handleLogout');
+  const leave = fn('async function _handleLogoutOnce');
   assert.ok(leave.includes('const _leavingEmptiesRoom = _othersLive === null ? _onlineCount <= 1 : _othersLive === 0;'));
 });
 

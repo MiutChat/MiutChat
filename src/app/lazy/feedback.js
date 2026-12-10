@@ -99,9 +99,11 @@ async function _fbSubmit() {
   if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'SENDING…'; }
 
   try {
-    if (db) {
+    // The room is stored only as its hashed id (the same one used as the room's document id), never the code people type.
+    const _rid = roomCode && window.__miutRoomHashId ? window.__miutRoomHashId(roomCode) : '';
+    if (db && _rid) {
       await db.collection('feedback').add({
-        roomCode,
+        roomCode: _rid,
         rating:     _fbRating,
         tags:       Array.from(_fbTags),
         comment:    commentText,

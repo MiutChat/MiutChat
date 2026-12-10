@@ -719,13 +719,138 @@ function _chunkProgressLabel(have, total, isMine) {
   return `${isMine ? 'Sending' : 'Receiving'} file… ${have}/${total} parts (${pct}%)`;
 }
 
+/* ── Image viewer with zoom ────────────────────────────────────────────────────────────────────────────────────────
+ * Pinch (two fingers), double-tap / double-click, mouse wheel, the + / − buttons and the + − 0 keys all zoom; one finger
+ * or the mouse pans while zoomed. Pointer events cover touch, pen and mouse with one code path. Everything happens on the
+ * device on the already-decrypted blob URL: nothing is requested, nothing is sent. */
+const _MV_MIN = 1, _MV_MAX = 6, _MV_DOUBLE = 2.5;
+const _mv = { s: 1, x: 0, y: 0, ptrs: new Map(), pinch: null, pan: null, lastTap: null, gestureAt: 0, wired: false };
+
+function _mvImg() { return document.getElementById('mv-img'); }
+function _mvClamp() {
+  const img = _mvImg(); if (!img) return;
+  _mv.s = Math.min(_MV_MAX, Math.max(_MV_MIN, _mv.s));
+  // The picture may not be dragged out of reach: when it is bigger than the screen its edge stops at the screen edge;
+  // when it is smaller it stays centred.
+  const maxX = Math.max(0, (img.offsetWidth  * _mv.s - window.innerWidth)  / 2);
+  const maxY = Math.max(0, (img.offsetHeight * _mv.s - window.innerHeight) / 2);
+  _mv.x = Math.min(maxX, Math.max(-maxX, _mv.x));
+  _mv.y = Math.min(maxY, Math.max(-maxY, _mv.y));
+}
+function _mvApply() {
+  const img = _mvImg(); if (!img) return;
+  _mvClamp();
+  img.style.transform = _mv.s === 1 && !_mv.x && !_mv.y ? '' : `translate(${_mv.x}px, ${_mv.y}px) scale(${_mv.s})`;
+  img.classList.toggle('mv-zoomed', _mv.s > 1.001);
+}
+// Zoom to `next`, keeping the picture point under (cx, cy) fixed on screen. Coordinates are relative to the screen centre,
+// which is where the picture's transform origin sits.
+function _mvZoomAt(next, cx, cy) {
+  next = Math.min(_MV_MAX, Math.max(_MV_MIN, next));
+  const qx = (cx - _mv.x) / _mv.s, qy = (cy - _mv.y) / _mv.s;
+  _mv.s = next; _mv.x = cx - next * qx; _mv.y = cy - next * qy;
+  if (next <= _MV_MIN) { _mv.x = 0; _mv.y = 0; }
+  _mvApply();
+}
+function _mvReset() { _mv.s = 1; _mv.x = 0; _mv.y = 0; _mv.ptrs.clear(); _mv.pinch = null; _mv.pan = null; _mv.lastTap = null; _mvApply(); }
+const _mvRel = e => ({ x: e.clientX - window.innerWidth / 2, y: e.clientY - window.innerHeight / 2 });
+
+function _mvWire() {
+  if (_mv.wired) return;
+  const img = _mvImg(), v = document.getElementById('media-viewer'); if (!img || !v) return;
+  _mv.wired = true;
+  img.draggable = false;
+
+  img.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { img.setPointerCapture(e.pointerId); } catch {}
+    _mv.ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (_mv.ptrs.size === 2) {
+      const [a, b] = [..._mv.ptrs.values()];
+      _mv.pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, s: _mv.s };
+      _mv.pan = null; _mv.lastTap = null;
+    } else if (_mv.ptrs.size === 1) {
+      _mv.pan = { x: e.clientX, y: e.clientY, moved: false, t: Date.now() };
+    }
+  });
+
+  img.addEventListener('pointermove', e => {
+    const p = _mv.ptrs.get(e.pointerId); if (!p) return;
+    p.x = e.clientX; p.y = e.clientY;
+    if (_mv.pinch && _mv.ptrs.size >= 2) {
+      const [a, b] = [..._mv.ptrs.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mid = _mvRel({ clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 });
+      _mvZoomAt(_mv.pinch.s * d / _mv.pinch.d, mid.x, mid.y);
+      _mv.gestureAt = Date.now();
+    } else if (_mv.pan) {
+      const dx = e.clientX - _mv.pan.x, dy = e.clientY - _mv.pan.y;
+      if (!_mv.pan.moved && Math.hypot(dx, dy) < 6) return;     // a tap is not a drag
+      _mv.pan.moved = true; _mv.gestureAt = Date.now();
+      if (_mv.s > 1) { _mv.x += dx; _mv.y += dy; _mvApply(); }
+      _mv.pan.x = e.clientX; _mv.pan.y = e.clientY;
+    }
+  });
+
+  const end = e => {
+    if (!_mv.ptrs.has(e.pointerId)) return;
+    _mv.ptrs.delete(e.pointerId);
+    try { img.releasePointerCapture(e.pointerId); } catch {}
+    if (_mv.pinch && _mv.ptrs.size < 2) {
+      _mv.pinch = null;
+      // The finger left standing carries on as a pan from where it is, instead of the picture jumping.
+      const left = [..._mv.ptrs.values()][0];
+      _mv.pan = left ? { x: left.x, y: left.y, moved: true, t: 0 } : null;
+      return;
+    }
+    const pan = _mv.pan; _mv.pan = null;
+    if (e.type !== 'pointerup' || !pan || pan.moved) return;
+    // A tap. Two taps close together zoom in on the spot (or back out).
+    const now = Date.now(), last = _mv.lastTap;
+    if (last && now - last.t < 320 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 30) {
+      const r = _mvRel(e);
+      _mvZoomAt(_mv.s > 1.01 ? 1 : _MV_DOUBLE, r.x, r.y);
+      _mv.lastTap = null; _mv.gestureAt = now;
+    } else {
+      _mv.lastTap = { t: now, x: e.clientX, y: e.clientY };
+    }
+  };
+  img.addEventListener('pointerup', end);
+  img.addEventListener('pointercancel', end);
+
+  v.addEventListener('wheel', e => {
+    if (img.style.display === 'none') return;
+    e.preventDefault();
+    const r = _mvRel(e);
+    _mvZoomAt(_mv.s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0018)), r.x, r.y);
+    _mv.gestureAt = Date.now();
+  }, { passive: false });
+
+  v.querySelector('.mv-zoom-in')?.addEventListener('click',  () => { _mvZoomAt(_mv.s * 1.6, 0, 0); _mv.gestureAt = Date.now(); });
+  v.querySelector('.mv-zoom-out')?.addEventListener('click', () => { _mvZoomAt(_mv.s / 1.6, 0, 0); _mv.gestureAt = Date.now(); });
+
+  document.addEventListener('keydown', e => {
+    if (v.style.display === 'none' || img.style.display === 'none') return;
+    if (e.key === 'Escape') { e.preventDefault(); closeMediaViewer(); }
+    else if (e.key === '+' || e.key === '=') _mvZoomAt(_mv.s * 1.4, 0, 0);
+    else if (e.key === '-' || e.key === '_') _mvZoomAt(_mv.s / 1.4, 0, 0);
+    else if (e.key === '0') _mvReset();
+  });
+}
+
+/** True right after a pinch, drag or double-tap: the click the browser sends at the end of that gesture must not close the viewer. */
+export function viewerGestureActive() { return Date.now() - _mv.gestureAt < 400 || _mv.ptrs.size > 0; }
+
 export function openViewer(type, src) {
   const v = document.getElementById('media-viewer'), img = document.getElementById('mv-img'), vid = document.getElementById('mv-video');
   if (!v) return;
+  _mvWire();
+  _mvReset();
   if (img) { img.src = ''; img.style.display = 'none'; }
   if (vid) { vid.src = ''; vid.style.display = 'none'; }
   if (type === 'img'   && img) { img.src = src; img.style.display = 'block'; }
   if (type === 'video' && vid) { vid.src = src; vid.style.display = 'block'; }
+  v.classList.toggle('mv-is-img', type === 'img');
   v.style.display = 'flex';
 }
 
@@ -734,6 +859,7 @@ export function closeMediaViewer() {
   v.style.display = 'none';
   const vid = document.getElementById('mv-video'); if (vid) { vid.pause?.(); vid.src = ''; }
   const img = document.getElementById('mv-img');   if (img) img.src = '';
+  _mvReset();
 }
 
 export async function decryptAndShow(encData, mime, type, fileName, domId, extra = {}) {

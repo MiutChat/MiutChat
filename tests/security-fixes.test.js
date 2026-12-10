@@ -82,7 +82,7 @@ test('the CSP header really points browsers at this endpoint, and the origin gua
 
 /* ───────────────────────── /api/flag: reporters cannot outnumber IPs ───────────────────────── */
 function fakeKv() { const m = new Map(); return { get: async k => m.has(k) ? m.get(k) : null, put: async (k, v) => { m.set(k, v); } }; }
-async function flag(env, { ip, from, category = 'threat', room = 'room12345', doc = 'doc12345' }) {
+async function flag(env, { ip, from, category = 'threat', room = 'rAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1', doc = 'doc12345' }) {
   const mod = await imp('functions/api/flag.js');
   const res = await mod.onRequest({ env, request: new Request('https://miutchat.pages.dev/api/flag', { method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip }, body: JSON.stringify({ roomId: room, docId: doc, category, from }) }) });
   return res.json();
@@ -100,7 +100,7 @@ test('flag: two genuinely different IPs still hide a sensitive message; non-sens
   assert.equal((await flag(env, { ip: '203.0.113.5', from: 'a' })).hidden, false);
   assert.equal((await flag(env, { ip: '198.51.100.7', from: 'b' })).hidden, true);
   const env2 = { MIUT_KV: fakeKv() };
-  const h = o => flag(env2, { category: 'hate', room: 'room22222', doc: 'doc22222', ...o });
+  const h = o => flag(env2, { category: 'hate', room: 'rBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2', doc: 'doc22222', ...o });
   assert.equal((await h({ ip: '203.0.113.5', from: 'a' })).hidden, false);
   assert.equal((await h({ ip: '198.51.100.7', from: 'b' })).hidden, false);
   assert.equal((await h({ ip: '198.51.100.7', from: 'c' })).hidden, false, 'same IP twice is still two votes at most');
