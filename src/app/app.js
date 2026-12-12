@@ -67,6 +67,16 @@
 const _ROOM_CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{6,64}$/;
 export const APP_VERSION = '1.0.0';
 
+// Codes made entirely of punctuation/symbols, a single character repeated
+// the whole way through ('------', '......'), or with runs of internal
+// whitespace are all technically inside _ROOM_CODE_RE's charset but aren't
+// anything a person would actually choose \u2014 in practice they're either a
+// paste gone wrong or a low-entropy guess. None of this narrows the
+// charset itself (every room code still gets put through the same SHA-256
+// hash before it ever reaches Firestore \u2014 see roomHashId in db-manager.js
+// \u2014 so these are quality/entropy checks, not a security boundary).
+const _ALL_SAME_CHAR_RE = /^(.)\1+$/;
+
 function validateRoomCode(code) {
   if (!code || typeof code !== 'string') {
     showError('Please enter a room code'); return false;
@@ -79,6 +89,15 @@ function validateRoomCode(code) {
   }
   if (code === '.' || code === '..') {
     showError('Invalid room code'); return false;
+  }
+  if (!/[a-zA-Z0-9]/.test(code)) {
+    showError('Room code needs at least one letter or number'); return false;
+  }
+  if (_ALL_SAME_CHAR_RE.test(code)) {
+    showError('Room code is too simple \u2014 use a mix of characters'); return false;
+  }
+  if (/ {2,}/.test(code)) {
+    showError('Room code can\u2019t contain repeated spaces'); return false;
   }
   return true;
 }
@@ -1931,6 +1950,17 @@ function switchJoinTab(tab) {
   document.querySelectorAll('.join-tab-panel').forEach(p => p.classList.remove('active'));
   qs(`.join-tab-btn[data-tab="${tab}"]`)?.classList.add('active');
   $(`tab-${tab}`)?.classList.add('active');
+  // #join-error is shared between both tabs (see _activeJoinTab above) — an
+  // error left over from the tab being switched AWAY from is stale the
+  // moment that tab is no longer visible, so clear it rather than leaving
+  // it displayed under the tab now showing. An error that belongs to the
+  // tab being switched TO (if any) is left exactly as it was.
+  const err = $('join-error');
+  if (err && err.dataset.tab && err.dataset.tab !== tab) {
+    err.innerHTML = ''; // also drops any injected .error-retry-btn
+    err.className = 'error-msg';
+    delete err.dataset.tab;
+  }
 }
 
 function resolveName() {
@@ -2552,7 +2582,7 @@ async function promoteToAdmin(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'admin' });
-    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was promoted to admin`, null, null, { skipAuditLog: true, silent: true, icon: 'star' });
     _logModeration('promoted', uid, name);
     toast(`${name} is now Admin`, '', 'star');
   } catch(e) { errToast('Couldn\u2019t make that member an admin', e); }
@@ -2579,7 +2609,7 @@ async function demoteMember(uid, name) {
     await db.collection('rooms').doc(state.roomCode)
       .collection('members').doc(uid)
       .update({ role: 'member' });
-    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was demoted to member`, null, null, { skipAuditLog: true, silent: true, icon: 'dot' });
     _logModeration('demoted', uid, name);
     toast(`${name} is now a member`, '', 'ok');
   } catch (e) { errToast('Couldn\u2019t remove admin rights', e); }
@@ -2611,7 +2641,7 @@ async function blockMember(uid, name) {
     await roomRef.collection('members').doc(uid).update({
       online: false, approved: false, blocked: true,
     }).catch(() => {}); // best-effort — the block list above is what actually matters for re-entry
-    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true });
+    await sendSys(`${name} was blocked by ${_isAdmin ? 'an admin' : 'a member'}`, null, null, { skipAuditLog: true, silent: true, icon: 'trash' });
     // Force-rotate now rather than waiting for the reactive "member left"
     // trigger — that path depends on a live presence listener noticing the
     // departure, which (per a real bug already fixed once) doesn't
@@ -2669,6 +2699,18 @@ async function openMemberDetail(uid, m) {
   const online = _isTrulyOnline(uid, m);
   statusEl.textContent = online ? '● Online' : 'Offline';
   statusEl.className = 'md-row-value ' + (online ? 'status-online' : 'status-offline');
+
+  const lastSeenRow = $('md-lastseen-row'), lastSeenEl = $('md-lastseen');
+  if (lastSeenRow && lastSeenEl) {
+    const seenMs = isMe ? Date.now() : _hbMillis(m.lastSeen); // "you" are always current
+    if (online || !seenMs) {
+      lastSeenRow.style.display = 'none';
+    } else {
+      lastSeenRow.style.display = '';
+      lastSeenEl.textContent = _fmtLastSeen(seenMs);
+      lastSeenEl.title = new Date(seenMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    }
+  }
 
   const approvalEl = $('md-approval');
   if (m.blocked) { approvalEl.textContent = 'Blocked'; approvalEl.className = 'md-row-value status-blocked'; }
@@ -2918,10 +2960,19 @@ const _purgeTimers = new Map();
 
 function _isPurger() {
   const me = state.me?.id;
-  if (!me || !_lastMembersSnap) return true;
+  // Reads _rawMembersSnap (the always-current full roster), not
+  // _lastMembersSnap — that one now holds the full roster too (see
+  // _applyPresence below, which renders offline members instead of
+  // filtering them out before renderMembers ever sees them), so it can no
+  // longer double as "the live members" for this election on its own. This
+  // does its own per-member liveness check instead, via _isLiveMember,
+  // preserving the original guarantee that only a genuinely live member can
+  // become the purger.
+  if (!me || !_rawMembersSnap) return true;
+  const now = Date.now();
   let min = null;
-  _lastMembersSnap.docs.forEach(d => {
-    if (d.data()?.online && (min === null || d.id < min)) min = d.id;
+  _rawMembersSnap.docs.forEach(d => {
+    if (_isLiveMember(d.data(), d.id, me, now) && (min === null || d.id < min)) min = d.id;
   });
   return min === null || min === me;
 }
@@ -3265,7 +3316,7 @@ async function _autoRotateEpoch(reason) {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
     _msgsSinceEpoch = 0;
-    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`);
+    await sendSys(`Key auto-rotated 🔑 (${reason}) — epoch ${newEpoch} active`, null, null, { silent: true, icon: 'key' });
   } catch (e) {
     // This used to fail completely silently. Auto-rotation on a member
     // leaving is the ONLY mechanism this app has for cutting off a departed
@@ -3297,7 +3348,7 @@ async function rotateKey() {
   try {
     await db.collection('rooms').doc(state.roomCode).update({ epoch: newEpoch });
     _roomEpoch = newEpoch;
-    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`);
+    await sendSys(`Encryption key rotated — epoch ${newEpoch} is now active`, null, null, { silent: true, icon: 'key' });
     toast('Key rotated', `Epoch ${newEpoch} now active`, 'key');
   } catch(e) { errToast('Couldn\u2019t rotate the key', e); }
 }
@@ -3426,7 +3477,7 @@ async function fetchHistoryOnce(code, cachedHigh = 0) {
     }
 
     _healChunksSoon();
-    if (hasNew) scrollBottom();
+    if (hasNew) { scrollBottom(); setTimeout(_markVisibleAsRead, 300); }
 
     // Show "load earlier" button if there are more messages
     if (!cachedHigh) _updateLoadEarlierBtn();
@@ -3513,6 +3564,23 @@ function _hbMillis(v) {
   return typeof v === 'number' ? v : 0;
 }
 
+// Friendly relative time for a member's last-seen / a reader's read-time —
+// "3 minutes ago", "2 hours ago", "5 days ago", then a full date beyond a
+// week (a bare day-count stops being useful at that point).
+function _fmtLastSeen(ms) {
+  if (!ms) return null;
+  const diff = Date.now() - ms;
+  if (diff < 0) return 'just now'; // clock skew guard
+  const m = Math.floor(diff / 60000);
+  if (m < 1)  return 'just now';
+  if (m < 60) return `${m} minute${m === 1 ? '' : 's'} ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} hour${h === 1 ? '' : 's'} ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7)  return `${d} day${d === 1 ? '' : 's'} ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 function _isLiveMember(m, uid, myId, now) {
   if (!m || m.online !== true) return false;
   if (uid === myId) return true;
@@ -3568,7 +3636,6 @@ async function _applyPresence(code, snap, fromTimer) {
   _rawMembersSnap = snap;
   const _liveNow = _liveDocs(snap, state.me?.id, Date.now());
   const _realOnlineCount = _liveNow.length;
-  const liveSnap = _liveSnap(snap, _liveNow);
   const changed = _onlineCount !== _realOnlineCount;
   _onlineCount = _realOnlineCount;
 
@@ -3610,8 +3677,11 @@ async function _applyPresence(code, snap, fromTimer) {
   }
 
   updateOnlineUI();
-  _lastMembersSnap = liveSnap;
-  renderMembers(liveSnap);
+  // Render the FULL roster (offline members included), not just the live
+  // subset — _isLiveMember/_rawMembersSnap (see _isPurger) are what still
+  // need the live-only view, for counting and for purger election.
+  _lastMembersSnap = snap;
+  renderMembers(snap);
 
   if (fromTimer) return;
 
@@ -3838,7 +3908,7 @@ export function startChatListeners() {
               // PART 5: afterReceive hook
               let _rcvPayload = { id, data };
               if (typeof runHooks === 'function') _rcvPayload = await runHooks('afterReceive', _rcvPayload);
-              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id);
+              await renderMsg(_rcvPayload.data || data, _rcvPayload.id || id, undefined, { live: true });
             } // end trackNonce
           } // end validateMessageTimestamp
           hasNew = true;
@@ -4429,6 +4499,14 @@ function _toggleSelectMsg(docId, el) {
   } else {
     _selectedIds.add(docId);
     el.classList.add('selected');
+    // A floating reaction strip left open for a DIFFERENT message than the
+    // one just selected is now stale — it's positioned over a bubble that
+    // is no longer the thing being acted on, and leaving it up read as "it
+    // doesn't close when I select something else". A strip still open for
+    // THIS same message (the long-press that opened it also entered select
+    // mode) is left alone.
+    const openStrip = document.querySelector('.msg-action-strip');
+    if (openStrip && openStrip._forWrap !== el) openStrip.remove();
   }
   // Deselecting your way down to zero should just leave select mode
   // entirely, rather than sitting there showing "0 selected" with the
@@ -4512,15 +4590,38 @@ function closeMsgInfo() {
 async function _showMsgInfo(docId) {
   const overlay = $('msg-info-modal');
   if (!overlay || !state.roomCode || !db) return;
+
+  // Open immediately with a loading skeleton, BEFORE the network round-trip
+  // — this used to wait for the fetch (and then, for the sender, a second
+  // round-trip per reader to resolve names) before showing anything at all,
+  // which on a slow connection looked like tapping "Message info" did
+  // nothing. Every await below is guarded against the overlay having been
+  // closed in the meantime, so a user who dismisses it mid-fetch doesn't
+  // have it pop back open once the network call finally resolves.
+  const rowsEl = $('mi-rows');
+  rowsEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
+  $('mi-readby-label').style.display = 'none';
+  $('mi-readers').innerHTML = '';
+  overlay.style.display = 'flex';
+
   let data;
   try {
     const snap = await db.collection('rooms').doc(state.roomCode).collection('messages').doc(docId).get();
     data = snap.exists ? snap.data() : null;
   } catch {
+    if (overlay.style.display === 'none') return; // closed while the fetch was in flight
+    rowsEl.innerHTML = '';
     toast('Message info', "Couldn't load the details. Please try again.", 'err');
+    closeMsgInfo();
     return;
   }
-  if (!data) { toast('Message info', 'This message no longer exists.', 'warn'); return; }
+  if (overlay.style.display === 'none') return; // closed before the fetch resolved — don't resurrect it
+  if (!data) {
+    rowsEl.innerHTML = '';
+    toast('Message info', 'This message no longer exists.', 'warn');
+    closeMsgInfo();
+    return;
+  }
 
   const sentMs = _createdMs(data) || data.ts || 0;
   const readBy = data.readBy || {};
@@ -4552,7 +4653,7 @@ async function _showMsgInfo(docId) {
     if (summary) rows.push(['REACTIONS', summary]);
   }
   rows.push(['MESSAGE ID', docId]);
-  $('mi-rows').innerHTML = rows.map(([k, v]) =>
+  rowsEl.innerHTML = rows.map(([k, v]) =>
     `<div class="md-row"><span class="md-row-label">${k}</span><span class="md-row-value">${esc(String(v))}</span></div>`
   ).join('');
 
@@ -4565,18 +4666,24 @@ async function _showMsgInfo(docId) {
     if (!readerIds.length) {
       readersEl.innerHTML = '<div class="mi-empty">Nobody has read this yet</div>';
     } else {
-      const people = await Promise.all(readerIds.map(async uid => {
+      readersEl.innerHTML = '<div class="mi-loading"><span class="media-decrypt-spinner"></span></div>';
+      // Earliest reader first — readBy stores {uid: millis}, so this is the
+      // actual order people saw it, not an arbitrary object-key order.
+      const sortedReaderIds = [...readerIds].sort((a, b) => (readBy[a] || 0) - (readBy[b] || 0));
+      const people = await Promise.all(sortedReaderIds.map(async uid => {
         try {
           const m = await db.collection('rooms').doc(state.roomCode).collection('members').doc(uid).get();
-          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room' };
-        } catch { return { name: 'Member' }; }
+          return { name: m.exists ? (m.data().name || 'Member') : 'Left the room', readAt: readBy[uid] };
+        } catch { return { name: 'Member', readAt: readBy[uid] }; }
       }));
-      readersEl.innerHTML = people.map(p =>
-        `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span></div>`
-      ).join('');
+      if (overlay.style.display === 'none') return; // closed while reader names were loading
+      readersEl.innerHTML = people.map(p => {
+        const when = p.readAt ? _fmtLastSeen(p.readAt) : '';
+        const full = p.readAt ? new Date(p.readAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+        return `<div class="mi-reader"><span class="mi-reader-avatar" style="background:${avatarColor(p.name)}">${esc(initials(p.name))}</span><span class="mi-reader-name">${esc(p.name)}</span>${when ? `<span class="mi-reader-time" title="${esc(full)}">${esc(when)}</span>` : ''}</div>`;
+      }).join('');
     }
   }
-  overlay.style.display = 'flex';
 }
 
 // ─── Audit log viewer ─────────────────────────────────────────────────────────
@@ -5244,6 +5351,8 @@ async function sendSys(text, roomCodeOverride, meOverride, opts = {}) {
     senderId:  _me.id,   // ← required by security rules
     createdAt: ts_now(),
     ts:        _sts,
+    silent:    !!opts.silent,
+    icon:      opts.icon || null,
   }).catch(() => {});
 
   // Also mirror this notice into the durable audit log (see _logModeration
@@ -5646,19 +5755,19 @@ function _scheduleDecryptRetry(wrap, data, docId, onHealed) {
  * paths set the id only after it, so two of them could still both draw it. This is the last line: if a bubble for
  * this document id is already on screen, or is being drawn right now, do nothing. */
 const _renderInFlight = new Set();
-export async function renderMsg(data, docId, insertBeforeEl) {
+export async function renderMsg(data, docId, insertBeforeEl, renderOpts = {}) {
   const id = docId ? String(docId) : '';
   const isPiece = !data?._assembled && (data?.type === 'chunk' || (data?.groupId && data?.chunkOf > 1));
-  if (!id || id.startsWith('local_') || isPiece) return _renderMsgImpl(data, docId, insertBeforeEl);
+  if (!id || id.startsWith('local_') || isPiece) return _renderMsgImpl(data, docId, insertBeforeEl, renderOpts);
   if (_renderInFlight.has(id)) return;
   const area = $('messages-area');
   if (area && area.querySelector(`[data-doc-id="${CSS.escape(id)}"]`)) return;
   _renderInFlight.add(id);
-  try { return await _renderMsgImpl(data, docId, insertBeforeEl); }
+  try { return await _renderMsgImpl(data, docId, insertBeforeEl, renderOpts); }
   finally { _renderInFlight.delete(id); }
 }
 
-async function _renderMsgImpl(data, docId, insertBeforeEl) {
+async function _renderMsgImpl(data, docId, insertBeforeEl, renderOpts = {}) {
   if (data?.readBy && state.me?.id && data.readBy[state.me.id]) _ackedIds.add(docId);
   const area = $('messages-area'); if (!area) return;
 
@@ -5682,7 +5791,13 @@ async function _renderMsgImpl(data, docId, insertBeforeEl) {
 
   if (data.type === 'system') {
     const div = document.createElement('div');
-    div.className = 'msg-system';
+    // Key-rotation / admin-promote-demote / block / member-management-mode
+    // events are "silent": still given a DOM node (so the message-TTL sweep
+    // below still finds and cleans them up like any other message) but
+    // hidden from the chat thread itself via .msg-system-silent — they're
+    // reviewable in the room's Audit Log instead. Join/rejoin/leave/create
+    // stay visible exactly as before.
+    div.className = 'msg-system' + (data.silent ? ' msg-system-silent' : '');
     // data-ts/data-doc-id so _runExpirySweep (message TTL) can find and
     // delete this too — without these, system messages ("X joined",
     // "Key rotated", etc.) were completely invisible to that selector and
@@ -5697,6 +5812,15 @@ async function _renderMsgImpl(data, docId, insertBeforeEl) {
     const text = await dec(data.enc, state.roomCode, data.senderId);
     div.innerHTML = `<span>${esc(text)}</span>`;
     _placeMsg(area, div, data, insertBeforeEl);
+    // Only a message actually arriving live (the real-time docChanges
+    // 'added' handler, not a history/cache load or our own optimistic
+    // send) toasts — otherwise reopening a room would replay a toast for
+    // every system notice in its history. Silent events still get a toast
+    // (that's the whole point of "silent" — reviewable but out of the
+    // chat flow, not invisible), just no permanent chat bubble.
+    if (renderOpts.live && !isMine) {
+      toast(text, '', data.icon || (data.silent ? 'dot' : 'user'));
+    }
     return;
   }
 
@@ -6836,6 +6960,17 @@ function showInlineActions(wrap, docId, plainText, msgTs, isMine, readyPromise) 
   });
 
   const close = e => {
+    // On mobile, touchstart fires (and bubbles to document) BEFORE click
+    // does. Re-tapping the react button itself to close an already-open
+    // strip would otherwise hit this generic "tap outside" listener on
+    // that same touchstart FIRST — removing the strip before the button's
+    // own click-driven toggle logic above ever runs — so by the time that
+    // click fires, there's no existing strip left to recognize as "mine"
+    // and it opens a brand-new one instead of staying closed. Exempting
+    // just the react button (not the bubble/media/etc.) preserves the
+    // ordinary behavior where a quick tap on a different message still
+    // closes a stray open strip via this same listener.
+    if (e.target.closest?.('.msg-react-btn')) return;
     if (strip.isConnected && !strip.contains(e.target)) {
       strip.remove();
       document.removeEventListener('click', close);
@@ -7101,10 +7236,15 @@ function initScrollFab() {
       if (fromBottom < 60) {
         hideScrollFab();
         _setUnreadCount(0);
-        _markVisibleAsRead();
       } else if (fromBottom > 120) {
         showScrollFab();
       }
+      // Scanning for newly-visible unread messages must NOT be gated on
+      // being near the bottom — scrolling UP into history (or never
+      // scrolling at all, in a short room) is exactly when a message
+      // becomes visible without ever being "near the bottom", and it still
+      // needs its read receipt acknowledged.
+      _markVisibleAsRead();
     });
   }, { passive: true });
   fab.addEventListener('click', () => { scrollBottom(); hideScrollFab(); });
@@ -7584,7 +7724,7 @@ async function _handoffAdminRole(roomCodeOverride, meOverride) {
       await db.collection('rooms').doc(_roomCode)
         .collection('members').doc(nextUid)
         .update({ role: 'admin' });
-      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me);
+      await sendSys(`${nextName} is now an admin ◆`, _roomCode, _me, { silent: true, icon: 'star' });
     }
   } catch {}
 }
@@ -7871,9 +8011,12 @@ function toggleMembersManage() {
       toast(
         on ? 'Member controls ON' : 'Member controls OFF',
         on ? 'Every member can now remove users and edit settings' : 'Only admins can manage the room',
-        on ? 'lock' : '🔓'
+        on ? 'lock' : 'shield'
       );
-      sendSys(on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`).catch(() => {});
+      sendSys(
+        on ? `${state.me.name} let every member manage the room` : `${state.me.name} limited room management to admins`,
+        null, null, { silent: true, icon: 'shield' }
+      ).catch(() => {});
     })
     .catch(() => { const t = $('members-manage-toggle'); if (t) t.checked = !on; });
 }
@@ -7934,10 +8077,21 @@ function showConfirm(title, msg, confirmLabel = 'CONFIRM') {
   });
 }
 
+// #join-error is one shared element used by BOTH the Create and Enter/Join
+// tabs (see src/index.html). Every error shown through it is inherently
+// about whichever tab was active when it fired — there's no such thing as
+// a "global" error here — so switchJoinTab() uses this tag to clear a
+// stale error left over from the OTHER tab instead of leaving it visible
+// after switching away and back.
+function _activeJoinTab() {
+  return document.querySelector('.join-tab-panel.active')?.id === 'tab-create' ? 'create' : 'enter';
+}
+
 function showError(msg, type) {
   const el = $('join-error'); if (!el) return;
   el.textContent = msg;
   el.className = 'error-msg' + (type ? ' error-' + type : '');
+  el.dataset.tab = _activeJoinTab();
   if (msg) {
     el.style.animation = 'none';
     requestAnimationFrame(() => { el.style.animation = 'shake .3s ease'; });
@@ -7969,6 +8123,7 @@ function showSmartError(e, context) {
   if (errEl2) {
     errEl2.innerHTML = `<span class="err-icon">${_errSvg}</span>${esc(title + ' — ' + detail)}`;
     errEl2.className = 'error-msg' + (type ? ' error-' + type : '');
+    errEl2.dataset.tab = context === 'create' ? 'create' : 'enter';
     errEl2.style.animation = 'none';
     requestAnimationFrame(() => { errEl2.style.animation = 'shake .3s ease'; });
     _healInBackground(errEl2, _autoFix, context);
