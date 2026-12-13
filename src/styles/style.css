@@ -230,6 +230,12 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .icon-btn{width:36px;height:36px;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:var(--r);color:var(--text2);position:relative;transition:color var(--fast) ease,background var(--fast) ease,transform .18s cubic-bezier(.22,1,.36,1)}
 .icon-btn svg{display:block;flex-shrink:0}
 .icon-btn:hover{background:var(--teal-dim);color:var(--teal);transform:scale(1.10)}
+/* Hover alone never fires on a touch screen, so without this an icon button
+   gave zero acknowledgement that a tap registered at all until whatever it
+   triggered showed up. Press-in is quick and firm (short duration, no
+   overshoot); the .18s spring already on the base rule handles the release,
+   so letting go always bounces back out from wherever the finger left off. */
+.icon-btn:active{background:var(--teal-dim);color:var(--teal);transform:scale(.88);transition-duration:.08s}
 .settings-gear-btn svg{transition:transform .55s cubic-bezier(.34,1.56,.64,1);transform-origin:center}
 .settings-gear-btn:hover svg{transform:rotate(75deg)}
 .settings-gear-btn:active svg{transform:rotate(150deg);transition-duration:.16s}
@@ -473,6 +479,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-reply-btn,.msg-react-btn,.msg-delete-btn{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:var(--bg3);border:1px solid var(--border);color:var(--text2);cursor:pointer;transition:background-color var(--fast) ease,color var(--fast) ease,border-color var(--fast) ease,opacity var(--fast) ease,box-shadow var(--fast) ease,transform var(--fast) var(--spring)}
 .msg-reply-btn:hover{color:var(--teal);border-color:var(--teal);background:var(--teal-dim);transform:scale(1.14)}
 .msg-react-btn:hover{color:var(--typing);border-color:var(--typing);background:rgba(247,196,48,.10);transform:scale(1.14)}
+.msg-reply-btn:active,.msg-react-btn:active,.msg-delete-btn:active{transform:scale(.86);transition-duration:.08s}
 .msg-delete-btn:hover{color:var(--danger);border-color:var(--danger);background:var(--d-dim);transform:scale(1.14)}
 /* Action strip */
 .msg-action-strip{position:absolute;bottom:calc(100% + 10px);z-index:80;display:flex;flex-direction:column;gap:0;background:var(--glass2);border:1px solid var(--border);border-radius:22px;padding:6px;box-shadow:var(--sh-glass);min-width:248px;max-width:295px;opacity:0;transform:scale(.84) translateY(14px);transition:opacity .17s ease,transform .22s var(--spring);pointer-events:none;contain:layout style paint}
@@ -484,6 +491,8 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .strip-emoji:hover,.strip-emoji:focus-visible{background:var(--teal-dim);transform:scale(1.28) translateY(-3px);outline:none}
 /* ➕ More reactions button */
 .strip-emoji-more{width:34px;height:34px;display:flex;align-items:center;justify-content:center;border-radius:10px;border:1.5px solid var(--border);background:var(--surf);color:var(--text2);flex-shrink:0;cursor:pointer;transition:background .12s,border-color .12s,color .12s,transform .12s cubic-bezier(.34,1.56,.64,1);-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+.strip-emoji:active{transform:scale(1.05);transition-duration:.07s}
+.strip-emoji-more:active,.strip-emoji-grid-btn:active{transform:scale(.9);transition-duration:.07s}
 .strip-emoji-more:hover,.strip-emoji-more:focus-visible{background:var(--teal-dim);border-color:var(--teal-b);color:var(--teal);transform:scale(1.1);outline:none}
 .strip-emoji-more.active{background:var(--teal-dim);border-color:var(--teal-b);color:var(--teal)}
 /* Extended grid — animated expand */
@@ -856,7 +865,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .room-config-desc{font-family:var(--fmono);font-size:.7rem;color:var(--text2);line-height:1.6}
 .room-config-option{display:flex;align-items:flex-start;gap:14px;padding:13px 14px;border:1px solid var(--border);border-radius:14px;cursor:pointer;transition:border-color var(--fast) ease,background var(--fast) ease}
 .room-config-option:hover{border-color:var(--teal-b);background:var(--teal-dim)}
-.rco-radio{width:16px;height:16px;border-radius:50%;border:2px solid var(--border);flex-shrink:0;margin-top:1px;transition:border-color var(--fast) ease,background var(--fast) ease}
+.rco-radio{width:16px;height:16px;border-radius:50%;border:2px solid var(--border);flex-shrink:0;margin-top:1px;box-shadow:0 0 0 0 transparent;transition:border-color var(--fast) ease,background var(--fast) ease,box-shadow .22s var(--spring)}
 .rco-radio.selected{border-color:var(--teal);background:var(--teal);box-shadow:0 0 0 3px var(--teal-dim)}
 .rco-title{font-family:var(--fui);font-size:.73rem;font-weight:700;color:var(--text);letter-spacing:.5px}
 .rco-sub{font-family:var(--fmono);font-size:.61rem;color:var(--text2);margin-top:3px;line-height:1.5}
@@ -1125,9 +1134,45 @@ button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-rad
 .msa-del-me,.msa-del-all{color:var(--danger);border-color:rgba(255,95,95,.25)}
 .msa-del-me:hover,.msa-del-all:hover{background:var(--d-dim);border-color:var(--danger)}
 .msa-count{font-family:var(--fui);font-size:.7rem;font-weight:700;letter-spacing:2px;color:var(--text)}
-.msg-wrapper.selectable{cursor:pointer;transition:opacity .12s}
-.msg-wrapper.selected .msg-bubble,.msg-wrapper.selected .msg-media{outline:2px solid var(--teal);border-radius:inherit}
+.msg-wrapper.selectable{cursor:pointer;transition:opacity .22s var(--spring)}
+/* box-shadow instead of outline so the highlight can transition smoothly —
+   outline-width historically doesn't animate reliably everywhere, box-shadow
+   always does. Resting state is a 0-spread, fully transparent "ring" so
+   there's an actual starting value to interpolate from, instead of the
+   highlight just popping into existence at full strength. */
+.msg-wrapper .msg-bubble,.msg-wrapper .msg-media{transition:box-shadow .22s var(--spring),transform .22s var(--spring)}
+.msg-wrapper .msg-bubble{box-shadow:0 0 0 0 transparent}
+.msg-wrapper.selected .msg-bubble,.msg-wrapper.selected .msg-media{box-shadow:0 0 0 2px var(--teal);border-radius:inherit}
 .msg-wrapper.selected{opacity:.85}
+.msg-wrapper.selectable:active .msg-bubble,.msg-wrapper.selectable:active .msg-media{transform:scale(.97);transition-duration:.08s}
+
+/* Selection indicator — an empty ring that fills teal and grows a checkmark
+   when picked, sitting in the gutter beside the bubble (opposite side from
+   wherever the bubble itself is aligned) rather than on top of its text.
+   Both pseudo-elements exist (invisible, opacity:0) even outside select mode
+   so entering/leaving select mode is a transition of an already-real box,
+   not a pop-in/pop-out of something that didn't exist a frame earlier — the
+   whole point being that every step here can reverse smoothly from wherever
+   it currently is if you tap again mid-animation, instead of snapping. */
+.msg-wrapper .msg-bubble-wrap::before{
+  content:'';position:absolute;top:50%;right:-28px;width:20px;height:20px;
+  border-radius:50%;border:2px solid var(--border2);background:var(--bg2);
+  opacity:0;transform:translateY(-50%) scale(.4);pointer-events:none;z-index:2;
+  transition:opacity .2s var(--spring),transform .3s var(--spring),background-color .18s var(--out),border-color .18s var(--out);
+}
+.msg-wrapper.sent .msg-bubble-wrap::before{right:auto;left:-28px}
+.msg-wrapper.selectable .msg-bubble-wrap{position:relative}
+.msg-wrapper.selectable .msg-bubble-wrap::before{opacity:1;transform:translateY(-50%) scale(1)}
+.msg-wrapper.selected .msg-bubble-wrap::before{background:var(--teal);border-color:var(--teal)}
+.msg-wrapper .msg-bubble-wrap::after{
+  content:'\2713';position:absolute;top:50%;right:-28px;width:20px;height:20px;
+  display:flex;align-items:center;justify-content:center;
+  font-size:12px;font-weight:700;color:var(--bg);
+  opacity:0;transform:translateY(-50%) scale(.3);pointer-events:none;z-index:3;
+  transition:opacity .2s var(--spring),transform .3s var(--spring);
+}
+.msg-wrapper.sent .msg-bubble-wrap::after{right:auto;left:-28px}
+.msg-wrapper.selected .msg-bubble-wrap::after{opacity:1;transform:translateY(-50%) scale(1)}
 
 /* ── TTL progress bar (replaces timer text) ──────────────────────── */
 .msg-ttl-bar{height:2px;border-radius:1px;background:var(--border);margin:3px 4px 0;overflow:hidden}

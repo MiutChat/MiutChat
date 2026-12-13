@@ -64,7 +64,7 @@
 // Room codes are used as Firestore document IDs. Without an allowlist, special
 // characters like / cause path-traversal, and . / .. cause SDK errors.
 // Applied at every entry point (handleCreate, handleEnter, joinFromInvite).
-const _ROOM_CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{6,64}$/;
+const _ROOM_CODE_RE = /^[a-zA-Z0-9 _\-@#!?+*=.]{8,64}$/;
 export const APP_VERSION = '1.0.0';
 
 // Codes made entirely of punctuation/symbols, a single character repeated
@@ -84,6 +84,9 @@ function validateRoomCode(code) {
   // Reject codes with zero-width or homoglyph-prone chars
   const cleaned = code.replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '');
   if (cleaned !== code) { showError('Room code contains invalid characters'); return false; }
+  if (code.length < 8) {
+    showError('Room code must be at least 8 characters'); return false;
+  }
   if (!_ROOM_CODE_RE.test(code)) {
     showError('Room code contains invalid characters. Use letters, numbers, spaces, or _ - @ # ! ? + * = .'); return false;
   }
@@ -7545,13 +7548,13 @@ function checkInviteCode(el) {
   // registry lookups on ordinary mid-typing pauses — see the matching
   // comment on input-room-code's own handler.
   { const v = el.value; const trimmed = v.trim();
-    const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 6;
+    const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 8;
     const delay = wasPaste ? 0 : (looksDone ? 150 : 450);
     _invPfT = setTimeout(() => window.prefetchRoom?.(v), delay); }
   const btn = $('invite-join-btn');
   const err = $('invite-error'); if (err) err.textContent = '';
   const code = el.value.trim();
-  if (btn) btn.disabled = !_ROOM_CODE_RE.test(code) || code.length < 6;
+  if (btn) btn.disabled = !_ROOM_CODE_RE.test(code) || code.length < 8;
 }
 
 async function joinFromInvite() {
@@ -8459,13 +8462,13 @@ function _wireAllHandlers() {
       // means "I'm done typing, about to tap Join", not "still typing mid-
       // code" — so shrink the wait from 450ms to 150ms instead of leaving
       // prefetch to race the tap. Left the full 450ms in place for anything
-      // shorter: codes are 6-64 free-form characters with no fixed length to
+      // shorter: codes are 8-64 free-form characters with no fixed length to
       // detect "done" from, and almost no keystroke passes this check before
       // the minimum length, so ordinary mid-typing pauses on a not-yet-valid
       // partial code still get the original, more conservative delay (no
       // extra load on the registry's request budget for those).
       const trimmed = v.trim();
-      const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 6;
+      const looksDone = _ROOM_CODE_RE.test(trimmed) && trimmed.length >= 8;
       const delay = wasPaste ? 0 : (looksDone ? 150 : 450);
       _pfT = setTimeout(() => window.prefetchRoom?.(v), delay);
     });
