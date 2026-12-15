@@ -992,29 +992,13 @@ function _onSearchShortcut(e) {
   else toggleSearch();
 }
 
-function calcEntropy(code) {
-  if (!code) return 0;
-  let pool = 0;
-  if (/[a-z]/.test(code)) pool += 26;
-  if (/[A-Z]/.test(code)) pool += 26;
-  if (/[0-9]/.test(code)) pool += 10;
-  if (/[^a-zA-Z0-9]/.test(code)) pool += 32;
-
-  // Penalise repeated characters e.g. "aaaaaaaaaa"
-  const unique = new Set(code).size;
-  const diversity = unique / code.length;  // 1 = all unique, 0.1 = very repetitive
-
-  // Bits of entropy approximation
-  const bits = code.length * Math.log2(pool || 1) * diversity;
-
-  // Score 0–4
-  if (bits < 28) return 0;   // Very Weak  — most PINs, short words
-  if (bits < 40) return 1;   // Weak       — phone numbers, "password1"
-  if (bits < 55) return 2;   // Fair       — "MySecret99"
-  if (bits < 70) return 3;   // Strong     — "Horse#Correct7"
-  return 4;                   // Very Strong
-}
-
+// ── Room code strength engine ────────────────────────────────────────────────
+// Replaces the old single-function calcEntropy() with a layered evaluator:
+// character/length validity are checked independently of pattern/dictionary
+// detection, and a long "random-looking" code that's actually a known
+// password or an obvious sequence is capped rather than scored on bit math
+// alone. Levels/colors/bar-widths are UNCHANGED from the original 5-level
+// meter — only what feeds the score changes.
 const _ENTROPY_META = [
   { label: 'VERY WEAK',   color: '#ff4444', width: '15%'  },
   { label: 'WEAK',        color: '#ff8800', width: '30%'  },
@@ -1023,21 +1007,195 @@ const _ENTROPY_META = [
   { label: 'VERY STRONG', color: '#2dd4bf', width: '100%' },
 ];
 
+// Commonly chosen / breached-list style codes. Checked against the raw
+// lowercased code AND a leetspeak-normalized version so "P@ssw0rd123" is
+// caught the same as "password123". This is a short curated list, not a
+// full breach-corpus lookup — it's meant to catch the obvious cases a
+// person would type without thinking, not to replace real password audits.
+const _COMMON_CODES = [
+  'password', 'password1', 'password123', 'passw0rd',
+  'welcome', 'welcome1', 'welcome123',
+  'qwerty', 'qwerty123', 'qwertyuiop',
+  '123456', '1234567', '12345678', '123456789', '1234567890',
+  '11111111', '00000000', 'aaaaaaaa',
+  'letmein', 'letmein123',
+  'admin', 'admin123', 'administrator',
+  'iloveyou', 'trustno1', 'dragon123', 'monkey123', 'sunshine1',
+  'master123', 'changeme', 'changeit', 'abc123456', 'abcdefgh',
+  'starwars1', 'football1', 'baseball1', 'superman1', 'whatever1',
+  'miutchat', 'miutroom', 'testroom', 'testcode', 'roomcode',
+];
+
+const _KEYBOARD_ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm', '1234567890'];
+const _REPEAT_CHAR_RE  = /(.)\1{3,}/;      // same char 4+ times in a row, anywhere
+const _REPEAT_GROUP_RE = /(.{2,4})\1{2,}/; // a 2-4 char group repeated 3+ times, e.g. "abcabcabc"
+
+function _normalizeSubstitutions(s) {
+  return s.toLowerCase()
+    .replace(/@/g, 'a').replace(/4/g, 'a')
+    .replace(/\$/g, 's').replace(/5/g, 's')
+    .replace(/0/g, 'o')
+    .replace(/3/g, 'e')
+    .replace(/1/g, 'i').replace(/!/g, 'i')
+    .replace(/\+/g, 't').replace(/7/g, 't');
+}
+
+function detectCommonCodes(code) {
+  const lower = code.toLowerCase();
+  const normalized = _normalizeSubstitutions(code);
+  for (const common of _COMMON_CODES) {
+    if (lower === common || lower.includes(common) || normalized === common || normalized.includes(common)) return true;
+  }
+  return false;
+}
+
+function _hasSequentialRun(code, minLen = 4) {
+  const lower = code.toLowerCase();
+  let ascRun = 1, descRun = 1;
+  for (let i = 1; i < lower.length; i++) {
+    const prev = lower.charCodeAt(i - 1), cur = lower.charCodeAt(i);
+    if (cur === prev + 1) { ascRun++; descRun = 1; }
+    else if (cur === prev - 1) { descRun++; ascRun = 1; }
+    else { ascRun = 1; descRun = 1; }
+    if (ascRun >= minLen || descRun >= minLen) return true;
+  }
+  return false;
+}
+
+function _hasKeyboardRun(code, minLen = 4) {
+  const lower = code.toLowerCase();
+  for (const row of _KEYBOARD_ROWS) {
+    for (let i = 0; i <= row.length - minLen; i++) {
+      const fwd = row.slice(i, i + minLen);
+      const rev = fwd.split('').reverse().join('');
+      if (lower.includes(fwd) || lower.includes(rev)) return true;
+    }
+  }
+  return false;
+}
+
+function detectPatterns(code) {
+  return {
+    commonCode:    detectCommonCodes(code),
+    sequential:    _hasSequentialRun(code),
+    keyboard:      _hasKeyboardRun(code),
+    repetition:    _REPEAT_CHAR_RE.test(code) || _ALL_SAME_CHAR_RE.test(code),
+    repeatedGroup: _REPEAT_GROUP_RE.test(code),
+  };
+}
+
+function validateCharacters(code) {
+  for (const ch of code) {
+    if (!/[a-zA-Z0-9 _\-@#!?+*=.]/.test(ch)) return { ok: false, invalidChar: ch };
+  }
+  return { ok: true, invalidChar: null };
+}
+
+function validateLength(code) {
+  return { ok: code.length >= 8 && code.length <= 64, tooShort: code.length < 8, tooLong: code.length > 64 };
+}
+
+// Character-variety + length bit estimate, same math as the original
+// calcEntropy(), then independently capped by whatever detectPatterns()
+// found — patterns and common-code matches influence the score on their
+// own rather than being folded into a single subtracted number.
+function estimateStrength(code, patterns) {
+  if (!code) return 0;
+  let pool = 0;
+  if (/[a-z]/.test(code)) pool += 26;
+  if (/[A-Z]/.test(code)) pool += 26;
+  if (/[0-9]/.test(code)) pool += 10;
+  if (/[^a-zA-Z0-9]/.test(code)) pool += 32;
+  const unique = new Set(code).size;
+  const diversity = unique / code.length;
+  const bits = code.length * Math.log2(pool || 1) * diversity;
+
+  let score;
+  if (bits < 28) score = 0;
+  else if (bits < 40) score = 1;
+  else if (bits < 55) score = 2;
+  else if (bits < 70) score = 3;
+  else score = 4;
+
+  if (patterns.commonCode) score = 0;
+  else if (patterns.sequential || patterns.keyboard || patterns.repetition || patterns.repeatedGroup) {
+    score = Math.min(score, 1);
+  }
+  return score;
+}
+
+// Kept for any external callers — now just the strength half of evaluateRoomCode().
+function calcEntropy(code) {
+  if (!code) return 0;
+  return estimateStrength(code, detectPatterns(code));
+}
+
+function _suggestForCode(code, r) {
+  if (r.invalidChar) return `Unsupported character detected: ${r.invalidChar}. Remove it to continue.`;
+  if (!code) return 'Enter a room code.';
+  if (code.length < 8) return `Keep going — room codes need at least 8 characters (${code.length}/8).`;
+  if (code.length > 64) return 'Room code is too long — 64 characters max.';
+  if (!r.hasLetterOrNumber) return 'Add at least one letter or number.';
+  if (r.patterns.commonCode) return 'That looks like a commonly used code — choose something more unique.';
+  if (r.patterns.sequential) return 'Avoid sequential patterns like "abcd" or "1234" — mix it up.';
+  if (r.patterns.keyboard) return 'Avoid keyboard patterns like "qwerty" — mix it up.';
+  if (r.patterns.repetition || r.patterns.repeatedGroup) return 'Avoid repeating characters or groups — add more variety.';
+  if (/^[a-z]+$/.test(code)) return 'Mix in uppercase letters, numbers, or symbols for a stronger code.';
+  if (r.score < 2) return 'Add more length or variety to strengthen this code.';
+  return 'Good! Your room code meets the minimum security requirement.';
+}
+
+// The single entry point for everything about a candidate room code's
+// strength: character validity, length, pattern/dictionary detection and
+// the resulting 0–4 score, plus one prioritized suggestion string. This
+// does NOT replace validateRoomCode()'s charset/format check (still used
+// unchanged at every entry point including join/invite, so old codes
+// keep working) — it's the additional strength layer applied only where
+// a NEW code is being chosen (room creation).
+function evaluateRoomCode(code) {
+  code = code || '';
+  const chars  = validateCharacters(code);
+  const length = validateLength(code);
+  const hasLetterOrNumber = /[a-zA-Z0-9]/.test(code);
+  const patterns = detectPatterns(code);
+  const score = estimateStrength(code, patterns);
+  const r = {
+    code, charsOk: chars.ok, invalidChar: chars.invalidChar,
+    lengthOk: length.ok, tooShort: length.tooShort, tooLong: length.tooLong,
+    hasLetterOrNumber, patterns, score, label: _ENTROPY_META[score].label,
+  };
+  r.valid = !!code && chars.ok && length.ok && hasLetterOrNumber && score >= 2;
+  r.suggestion = _suggestForCode(code, r);
+  return r;
+}
+
 function updateEntropyMeter(code) {
-  const wrap  = $('entropy-wrap');
-  const fill  = $('entropy-fill');
-  const label = $('entropy-label');
-  if (!wrap || !fill || !label) return;
+  const wrap    = $('entropy-wrap');
+  const fill    = $('entropy-fill');
+  const label   = $('entropy-label');
+  const suggest = $('entropy-suggest');
 
-  if (!code) { wrap.style.display = 'none'; return; }
-  wrap.style.display = 'flex';
+  const r = evaluateRoomCode(code);
 
-  const score = calcEntropy(code);
-  const meta  = _ENTROPY_META[score];
-  fill.style.width      = meta.width;
-  fill.style.background = meta.color;
-  label.textContent     = meta.label;
-  label.style.color     = meta.color;
+  if (!code) {
+    if (wrap) wrap.style.display = 'none';
+    if (suggest) suggest.textContent = '';
+  } else {
+    if (wrap) wrap.style.display = 'flex';
+    const meta = _ENTROPY_META[r.score];
+    if (fill)  { fill.style.width = meta.width; fill.style.background = meta.color; }
+    if (label) { label.textContent = meta.label; label.style.color = meta.color; }
+    if (suggest) { suggest.textContent = r.suggestion; suggest.style.color = r.valid ? 'var(--teal)' : ''; }
+  }
+  _updateCreateBtnState(r, code);
+}
+
+// The Create Room button only activates once the code passes every check
+// (format + strength FAIR-or-higher) — not just rejected after a click.
+function _updateCreateBtnState(r, code) {
+  const btn = $('btn-create');
+  if (!btn) return;
+  btn.disabled = !code || !r.valid;
 }
 
 // Belt-and-suspenders: also wire a native DOM listener so Android virtual
@@ -1049,6 +1207,7 @@ function _wireEntropyListeners() {
   ['input', 'keyup', 'compositionend'].forEach(ev => {
     el.addEventListener(ev, function () { updateEntropyMeter(el.value); });
   });
+  updateEntropyMeter(el.value || ''); // set the button's initial disabled state on load
 }
 
 // Map Firebase error codes → { title, detail, icon, type }
@@ -1911,21 +2070,85 @@ function setupSidebar() {
     ham.addEventListener('click', () => _sidebarOpen ? closeSidebar() : openSidebar());
   }
 
-  // SWIPE: right-from-left-edge opens, left-swipe closes
+  // DRAG: the sidebar now follows the finger live, in both directions,
+  // instead of only reacting to a completed swipe after the fact — and
+  // dragging can start ON the open sidebar itself (not just the backdrop),
+  // the same way a native drawer works. Letting go mid-drag settles toward
+  // whichever side the sidebar is already closest to (or the flick
+  // direction, for a fast short flick) by continuing the CSS transition
+  // from the exact live position — never snapping back to a fixed start.
   if (!document._miutSwipeWired) {
     document._miutSwipeWired = true;
-    let _sx = 0, _sy = 0;
+    let _sx = 0, _sy = 0, _st = 0, _sbWidth = 0, _tracking = false, _decided = false;
+
+    const sideEl = () => $('sidebar');
+
     document.addEventListener('touchstart', e => {
+      const el = sideEl(); if (!el) return;
       _sx = e.touches[0].clientX;
       _sy = e.touches[0].clientY;
+      _st = Date.now();
+      _decided = false;
+      // Only a genuine drag-start candidate: opening requires starting
+      // near the left edge (so an ordinary swipe deep in the chat doesn't
+      // accidentally summon the sidebar); closing can start anywhere,
+      // including on the sidebar itself.
+      _tracking = _sidebarOpen || _sx < 36;
+      if (_tracking) _sbWidth = el.getBoundingClientRect().width || 300;
     }, { passive: true });
+
+    document.addEventListener('touchmove', e => {
+      if (!_tracking) return;
+      const x = e.touches[0].clientX, y = e.touches[0].clientY;
+      const dx = x - _sx, dy = y - _sy;
+      if (!_decided) {
+        // Same vertical-dominant bail-out as before — don't hijack a
+        // vertical scroll (inside the member list, or the chat behind the
+        // backdrop) as a horizontal drag. Below a small threshold, wait;
+        // it might still turn out to be a tap.
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dy) > Math.abs(dx) * 1.4) { _tracking = false; return; }
+        _decided = true;
+        const el = sideEl();
+        if (el) el.classList.add('dragging');
+      }
+      e.preventDefault(); // we've committed to a horizontal drag now
+      const el = sideEl(); if (!el) return;
+      const base = _sidebarOpen ? 0 : -_sbWidth;
+      const px = Math.max(-_sbWidth, Math.min(0, base + dx));
+      el.style.setProperty('--sdx', px + 'px');
+      if (!$('sidebar-overlay')?.classList.contains('active')) {
+        // Show the backdrop as soon as it's visibly being dragged open,
+        // not only once fully open — otherwise the chat behind it looks
+        // inert/unstyled while mid-drag.
+        $('sidebar-overlay')?.classList.add('active');
+      }
+    }, { passive: false });
+
     document.addEventListener('touchend', e => {
-      if (e.target.closest && e.target.closest('#sidebar')) return;
-      const dx = e.changedTouches[0].clientX - _sx;
-      const dy = e.changedTouches[0].clientY - _sy;
-      if (Math.abs(dy) > Math.abs(dx) * 1.4 || Math.abs(dx) < 50) return;
-      if (dx > 0 && _sx < 36 && !_sidebarOpen) openSidebar();
-      else if (dx < 0 && _sidebarOpen) closeSidebar();
+      if (!_tracking) return;
+      _tracking = false;
+      const el = sideEl();
+      if (!_decided) return; // never moved enough to count as a drag — a tap, leave it alone
+      el?.classList.remove('dragging');
+      el?.style.removeProperty('--sdx');
+      const x = e.changedTouches[0].clientX;
+      const dx = x - _sx;
+      const elapsed = Date.now() - _st;
+      const fastFlick = elapsed < 220 && Math.abs(dx) > 28;
+      const base = _sidebarOpen ? 0 : -_sbWidth;
+      const liveX = Math.max(-_sbWidth, Math.min(0, base + dx));
+      const pastHalfway = liveX > -_sbWidth / 2;
+      const shouldOpen = fastFlick ? dx > 0 : pastHalfway;
+      if (shouldOpen) openSidebar(); else closeSidebar();
+    }, { passive: true });
+
+    document.addEventListener('touchcancel', () => {
+      if (!_tracking) return;
+      _tracking = false;
+      const el = sideEl();
+      el?.classList.remove('dragging');
+      el?.style.removeProperty('--sdx');
     }, { passive: true });
   }
 }
@@ -1978,9 +2201,13 @@ async function handleCreate() {
   const code = ($('input-create-code')?.value || '').trim();
   if (!validateRoomCode(code)) return;
 
-  const score = calcEntropy(code);
-  if (score < 2) {
-    showError('Code too weak — mix uppercase, numbers, and symbols (e.g. Flash#42)');
+  // Same evaluateRoomCode() the live meter uses, so the bar on screen and the
+  // actual create-time gate can never disagree. Only the CREATE path checks
+  // strength — validateRoomCode() above (shared with join/invite) stays
+  // format-only so previously created codes keep working everywhere else.
+  const evalResult = evaluateRoomCode(code);
+  if (evalResult.score < 2) {
+    showError(evalResult.suggestion || 'Code too weak — mix uppercase, numbers, and symbols (e.g. Flash#42)');
     return;
   }
 
@@ -4907,13 +5134,13 @@ function _wireLongPress(wrap, docId) {
 
   START_EVENTS.forEach(ev => wrap.addEventListener(ev, () => {
     timer = setTimeout(() => {
-      // A long-press directly on the bubble/media/file already opened the
-      // quick-react strip (see the shorter 480ms timer wired on those
-      // specific elements in renderMsg) — don't also enter multi-select for
-      // the same physical press, that's what made selection feel like it
-      // was firing on a hair trigger. Long-pressing empty wrap space (e.g.
-      // around the sender name/timestamp) still enters multi-select as before.
-      if (wrap.querySelector('.msg-action-strip')) return;
+      // A long-press directly on the bubble/media/file (any message type —
+      // text, image, sketch, file, voice) also opened the quick-react strip
+      // a little earlier, via the shorter 480ms timer wired on those
+      // specific elements in renderMsg — that's intentional, one hold now
+      // does both at once. _toggleSelectMsg already only closes a strip
+      // that belongs to a DIFFERENT message than the one just selected, so
+      // a strip opened for THIS same press is left exactly as it is here.
       if (navigator.vibrate) navigator.vibrate(28);
       if (!_selectMode) _enterSelectMode();
       _toggleSelectMsg(currentId(), wrap);
@@ -6711,9 +6938,11 @@ function showInlineActions(wrap, docId, plainText, msgTs, isMine, readyPromise) 
   function _reactWith(emoji) {
     toggleReaction(currentId(), emoji);
     strip.remove();
-    // Reacting is a single, complete action — leaving multi-select open
-    // afterward (if it happened to be active) is confusing, so close it too.
-    if (_selectMode) _exitSelectMode();
+    // Used to also exit multi-select here. Now that one long-press on a
+    // message opens both the strip AND selects it (any message type — text,
+    // image, sketch, file), that would undo the selection half the instant
+    // you reacted. Leaving select mode is now purely an explicit action
+    // (the Cancel button), not a side effect of reacting.
   }
 
   // Makes a quick-react OR grid emoji button

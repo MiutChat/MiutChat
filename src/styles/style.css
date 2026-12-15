@@ -146,6 +146,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .entropy-bar{flex:1;height:5px;border-radius:6px;background:var(--border);overflow:hidden}
 .entropy-fill{height:100%;border-radius:6px;width:0;transition:width .36s var(--out),background .26s ease}
 .entropy-label{font-size:.72rem;letter-spacing:2px;font-family:var(--fui);font-weight:700;white-space:nowrap;transition:color .26s ease}
+.entropy-suggest{font-size:.74rem;line-height:1.4;color:var(--text2);margin-top:5px;min-height:1.1em;transition:color .2s ease}
 .join-tabs{display:grid;grid-template-columns:1fr 1fr;gap:5px;background:var(--surf);border:1.5px solid var(--border);border-radius:var(--r);padding:5px}
 .join-tab-btn{display:flex;align-items:center;justify-content:center;gap:7px;padding:13px 8px;border-radius:12px;background:transparent;color:var(--text2);min-height:46px;touch-action:manipulation;font-family:var(--fui);font-size:.59rem;font-weight:700;letter-spacing:2px;transition:color var(--fast) var(--out),background var(--fast) var(--out),transform var(--fast) var(--spring)}
 .join-tab-btn svg{flex-shrink:0;transition:transform var(--fast) var(--spring)}
@@ -898,6 +899,14 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
   .hamburger-btn{display:flex!important}
   .sidebar{position:fixed!important;inset:0 auto 0 0!important;width:82vw!important;max-width:300px!important;transform:translateX(-108%)!important;pointer-events:none!important;z-index:31!important;box-shadow:none!important;transition:transform .3s cubic-bezier(.4,0,.2,1),box-shadow .3s ease!important;background:#0e1a19!important;overflow-y:auto;overflow-x:hidden}
   .sidebar.open{transform:translateX(0)!important;pointer-events:all!important;z-index:31!important;box-shadow:20px 0 60px rgba(0,0,0,.85)!important}
+  /* Live drag: --sdx is written on every touchmove tick (see setupSidebar),
+     so this tracks the finger 1:1 with no transition fighting it. Dropping
+     .dragging hands back off to whichever of the two rules above now
+     applies (.open or not), and since their own transition is still
+     active, the browser animates from wherever --sdx left the sidebar —
+     not from a fixed open/closed starting point — continuing the gesture
+     instead of restarting it. */
+  .sidebar.dragging{transform:translateX(var(--sdx,-108%))!important;transition:none!important;pointer-events:none!important}
   body.sidebar-active{overflow:hidden}
   .msg-bubble-wrap{max-width:88%}
   .msg-media{max-width:200px}

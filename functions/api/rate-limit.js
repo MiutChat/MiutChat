@@ -55,6 +55,30 @@ const BAN_TTL_SEC = 6 * 3600;
 const STRIKE_WINDOW_SEC = 600;
 const COOLDOWN_STEPS_SEC = [60, 300, 900, 1800];
 
+// Global caps — ACROSS ALL IPs combined, on top of (never instead of) the
+// per-IP limits above. A distributed abuser spreading requests across many
+// IPs/devices can stay under every individual IP's cap while still hammering
+// the backend; this is the backstop for that. Backed by the same Durable
+// Object as the per-IP checks (one extra id per action, named 'global:<action>'),
+// so the count itself is atomic — no separate infrastructure needed. Fails
+// open (never blocks) if the DO is unreachable: this is a backstop, never
+// the sole defense, and per-IP limiting still applies either way.
+const GLOBAL_LIMITS = {
+  create: { max: 300,  windowSec: 60 },
+  enter:  { max: 1200, windowSec: 60 },
+};
+
+async function checkGlobalLimit(action, env) {
+  const g = GLOBAL_LIMITS[action];
+  if (!g || !env.MIUT_RL_DO) return { allowed: true };
+  try {
+    return await checkLimitViaDO(env.MIUT_RL_DO, `global:${action}`, action, g.max, g.windowSec * 1000);
+  } catch (e) {
+    console.warn('[MIUT rate-limit] global limiter unreachable, failing open:', e && e.message || e);
+    return { allowed: true };
+  }
+}
+
 /**
  * @param {string} ip
  * @param {string} action
@@ -131,18 +155,41 @@ async function safetyStrike(env, token, add) {
     if (left > 0) return { cooldown: left };
   }
   if (!add) return { cooldown: 0 };
-  const stKey = `st:${token}`;
-  const count = (parseInt(await kv.get(stKey), 10) || 0) + 1;
-  if (count < 3) {
-    await kv.put(stKey, String(count), { expirationTtl: STRIKE_WINDOW_SEC });
-    return { cooldown: 0, strikes: count };
+
+  // Atomic increment: two strikes landing within the same tens-of-milliseconds
+  // window would otherwise both read the same pre-increment KV value and
+  // under-count (classic read-then-write race). Route the count through the
+  // same Durable Object that backs the per-IP window checks above instead —
+  // it's single-threaded per id, so concurrent strikes for the same token are
+  // serialized and the returned count is exact. 'strike-count' is a distinct
+  // action name so it doesn't share state with create/enter/send counters on
+  // that same per-token DO instance. maxCount is set far above what any real
+  // strike run would hit — this call is only ever used for its `count`, never
+  // its `allowed` field, so no legitimate strike is ever itself rate-limited.
+  let count;
+  if (env.MIUT_RL_DO) {
+    try {
+      const verdict = await checkLimitViaDO(env.MIUT_RL_DO, token, 'strike-count', 1_000_000, STRIKE_WINDOW_SEC * 1000);
+      count = verdict && typeof verdict.count === 'number' ? verdict.count : undefined;
+    } catch (e) {
+      console.warn('[MIUT rate-limit] strike DO unreachable, falling back to KV:', e && e.message || e);
+    }
   }
+  if (count === undefined) {
+    // Fallback only when the DO can't be reached — still better than nothing,
+    // just not atomic under true concurrency.
+    const stKey = `st:${token}`;
+    count = (parseInt(await kv.get(stKey), 10) || 0) + 1;
+    await kv.put(stKey, String(count), { expirationTtl: STRIKE_WINDOW_SEC });
+  }
+
+  if (count < 3) return { cooldown: 0, strikes: count };
   const lvKey = `lv:${token}`;
   const level = Math.min(parseInt(await kv.get(lvKey), 10) || 0, COOLDOWN_STEPS_SEC.length - 1);
   const secs = COOLDOWN_STEPS_SEC[level];
   await kv.put(cdKey, String(Date.now() + secs * 1000), { expirationTtl: Math.max(60, secs) });
   await kv.put(lvKey, String(level + 1), { expirationTtl: 3600 });
-  await kv.delete(stKey);
+  await kv.delete(`st:${token}`);
   return { cooldown: secs };
 }
 
@@ -205,6 +252,19 @@ export async function onRequestPost(context) {
   }
 
   const ip = await ipToken(request, env);
+
+  // Global cap checked first and cheaply (no ban-list lookup) — a single
+  // IP tripping only ITS OWN limit still gets the per-IP 'rate_limited'
+  // reason below; this one only fires when the combined load across every
+  // caller is what's excessive.
+  const globalVerdict = await checkGlobalLimit(action, env);
+  if (!globalVerdict.allowed) {
+    const retryAfter = Math.max(1, globalVerdict.retryAfter || 30);
+    return new Response(JSON.stringify({ allowed: false, retryAfter, reason: 'global_rate_limited' }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter), ...CORS },
+    });
+  }
 
   // Use env vars for limits if set, fall back to defaults
   const limit = {

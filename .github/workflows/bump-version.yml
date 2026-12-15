@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     # Skip commits made BY this workflow itself — without this it would
     # trigger itself in an infinite loop (bump → push → triggers push event → bump)
-    if: ${{ !contains(github.event.head_commit.message, 'bump version to') }}
+    if: ${{ !contains(github.event.head_commit.message, '...') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +42,6 @@ jobs:
           git config user.name "MiutChat"
           git config user.email "MiutChat@users.noreply.github.com"
           git add package.json
-          git commit -m "bump version to v${NEW_VERSION}"
+          git commit -m "bump version to v${NEW_VERSION}..."
           git push
           
