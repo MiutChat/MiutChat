@@ -163,11 +163,20 @@ test('_redirects only sends scanner-only paths to the canary, and never touches 
   const lines = read('public/_redirects').split('\n').filter(l => l.trim() && !l.startsWith('#'));
   assert.ok(lines.length >= 5 && lines.length <= 100, 'Pages allows at most 100 static redirects');
   const real = ['/', '/index.html', '/privacy', '/terms', '/about', '/landing', '/404', '/access', '/robots.txt', '/sitemap.xml', '/manifest.webmanifest', '/sw.js', '/offline.html'];
+  // Clean-URL aliases (200 = a REWRITE, serving an existing dist/ file's bytes
+  // while the address bar keeps the clean path) are the one legitimate kind of
+  // non-honeypot rule here; everything else must still be an honeypot line.
+  const CLEAN_URL_ALIASES = { '/create': '/create.html', '/enter': '/enter.html' };
   for (const l of lines) {
     const [src, dst, status] = l.trim().split(/\s+/);
-    assert.equal(dst, '/api/canary'); assert.equal(status, '302');
     assert.ok(src.startsWith('/') && !src.includes('**'));
     assert.ok(!src.slice(0, -1).includes('*') , 'a splat may only be at the end');
+    if (Object.prototype.hasOwnProperty.call(CLEAN_URL_ALIASES, src)) {
+      assert.equal(dst, CLEAN_URL_ALIASES[src]);
+      assert.equal(status, '200', `${src} must be a rewrite (200), not a redirect, so the address bar stays clean`);
+      continue;
+    }
+    assert.equal(dst, '/api/canary'); assert.equal(status, '302');
     assert.ok(!real.includes(src) && !src.startsWith('/api/') && !src.startsWith('/privacy') && !src.startsWith('/assets'), src);
   }
 });

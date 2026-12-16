@@ -1944,6 +1944,17 @@ function _showAnnouncementPopup(msg) {
       window.history.replaceState({}, '', window.location.pathname);
       return;
     }
+    // Clean-URL routing: /create and /enter (see scripts/build.js — dedicated
+    // pages with their own SEO metadata, same app bundle) land directly on the
+    // matching join-screen tab. Unlike the ?action=/#hash routes above, the
+    // URL itself IS the canonical address for these, so it's left in place
+    // rather than stripped via replaceState.
+    const _path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+    if (_path === '/create' || _path === '/create.html' || _path === '/enter' || _path === '/enter.html') {
+      showScreen('join-screen');
+      switchJoinTab(_path.startsWith('/create') ? 'create' : 'enter');
+      return;
+    }
     // Hash-based routing: miutchat.pages.dev/index.html#enterroom or #createroom
     const _hash = (window.location.hash || '').replace('#','').toLowerCase();
     if (_hash === 'enterroom' || _hash === 'joinroom') {
@@ -6202,6 +6213,9 @@ async function _renderMsgImpl(data, docId, insertBeforeEl, renderOpts = {}) {
       </div>
     </div>`;
 
+  // Lazy, non-blocking link preview — see _attachLinkPreview() above.
+  if (data.type === 'text' && plainText) _attachLinkPreview(wrap, plainText);
+
   // Wire reply button — supports text and media messages
   wrap.querySelector('.msg-reply-btn:not(.msg-react-btn)')?.addEventListener('click', e => {
     e.stopPropagation();
@@ -6723,6 +6737,64 @@ function _renderBlocks(escapedText, allowHeadings) {
   }
   flushList(); flushQuote();
   return out.join('\n');
+}
+
+// ── Link previews ────────────────────────────────────────────────────────────
+// Server-side only (/api/link-preview — see functions/api/link-preview.js):
+// the preview fetch happens on OUR backend, never directly from the client,
+// so opening a chat with a link in it never itself tells the linked site the
+// reader's IP, and the HTML it returns is never executed — just title/
+// description/image strings read back as JSON and escaped like anything else.
+// Cached by URL for the life of the tab so the same link repeated across a
+// room's history (or re-rendered on scroll) only ever triggers one request.
+const _linkPreviewCache = new Map(); // url -> result object | null (null = failed/no-preview, still cached)
+
+function _firstPreviewableUrl(text) {
+  const m = /\bhttps?:\/\/[^\s<]+/i.exec(text || '');
+  if (!m) return null;
+  return m[0].replace(/[.,;:!?)\]]+$/, ''); // trim trailing prose punctuation, same trim renderTextContent's linkifier uses
+}
+
+function _renderLinkPreviewCard(wrap, data) {
+  if (!data || !wrap.isConnected) return;               // message scrolled out / removed before the fetch resolved
+  if (wrap.querySelector('.msg-link-preview')) return;   // already attached (e.g. a re-render of the same message)
+  const host = wrap.querySelector('.msg-inner');
+  if (!host) return;
+  const card = document.createElement('a');
+  card.href = data.url;
+  card.target = '_blank';
+  card.rel = 'noopener noreferrer nofollow';
+  card.className = 'msg-link-preview';
+  card.innerHTML = `
+    ${data.image ? `<div class="mlp-image" style="background-image:url('${esc(data.image)}')"></div>` : ''}
+    <div class="mlp-body">
+      ${data.siteName ? `<div class="mlp-site">${esc(data.siteName)}</div>` : ''}
+      ${data.title ? `<div class="mlp-title">${esc(data.title)}</div>` : ''}
+      ${data.description ? `<div class="mlp-desc">${esc(data.description)}</div>` : ''}
+    </div>`;
+  host.appendChild(card);
+}
+
+// Fire-and-forget — never awaited by the caller. A slow or failing preview
+// (blocked host, timeout, no metadata, rate-limited) just means no card ever
+// appears; it never delays or breaks rendering the message itself.
+async function _attachLinkPreview(wrap, text) {
+  const url = _firstPreviewableUrl(text);
+  if (!url) return;
+  if (_linkPreviewCache.has(url)) { _renderLinkPreviewCard(wrap, _linkPreviewCache.get(url)); return; }
+  try {
+    const res = await fetch('/api/link-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    const data = await res.json().catch(() => null);
+    const ok = data && data.ok ? data : null;
+    _linkPreviewCache.set(url, ok);
+    _renderLinkPreviewCard(wrap, ok);
+  } catch {
+    _linkPreviewCache.set(url, null);
+  }
 }
 
 export function renderTextContent(text, allowHeadings) {

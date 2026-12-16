@@ -327,38 +327,86 @@ for (const f of SRI_FILES) {
 fs.writeFileSync(DIST+'/sri-manifest.json', JSON.stringify({ ts: new Date().toISOString(), hashes: sri }, null, 2));
 log('  done', Object.keys(sri).length+' hashes');
 
-log('PATCH', 'index.html');
-let html = fs.readFileSync(srcPath('index.html'),'utf8');
-html = html
-  .replace(/href="style\.css"/g,             'href="style.min.css"')
-  .replace(/src="app\.js"/g,                 'src="app.min.js"')
-  .replace(/src="db-manager\.js"/g,          'src="db-manager.min.js"')
-  .replace(/src="sw-bridge\.js"/g,           'src="sw-bridge.min.js"')
-  .replace(/src="placeholder-rotator\.js"/g, 'src="placeholder-rotator.min.js"')
-  .replace(/src="crypto-engine\.js"/g,       'src="crypto-engine.min.js"')
-  .replace(/src="crypto-bridge\.js"/g,       'src="crypto-bridge.min.js"')
-  .replace(/src="security\.js"/g,            'src="security.min.js"');
+log('PATCH', 'index.html + create.html + enter.html');
+const rawIndexHtml = fs.readFileSync(srcPath('index.html'),'utf8');
 
-if (isProd) {
-  for (const [f, h] of Object.entries(sri)) {
-    const e = f.replace(/\./g,'\\.').replace(/\//g,'\\/');
-    html = html
-      .replace(new RegExp('(src="'+e+'")', 'g'), '$1 integrity="'+h+'" crossorigin="anonymous"')
-      .replace(new RegExp('(href="'+e+'")', 'g'), '$1 integrity="'+h+'" crossorigin="anonymous"');
-  }
+// /create and /enter are dedicated, crawlable entry points — see src/app/app.js's
+// clean-URL routing (pathname check in _routeAfterSplash) and public/_redirects
+// (the /create → /create.html, /enter → /enter.html 200 rewrites that keep the
+// address bar clean). Both ship the EXACT SAME app bundle as index.html — only
+// the <head> metadata differs, so search engines and link previews see content
+// tailored to "create a room" vs "join a room" instead of the generic homepage
+// description either way. No separate build of app.js/app.min.js needed: the
+// routing lives in the one shared bundle, keyed off window.location.pathname.
+const BASE_URL = 'https://miutchat.pages.dev';
+const HEAD_VARIANTS = {
+  'index.html':  null, // unmodified — the original head as authored
+  'create.html': {
+    path: '/create',
+    title:              'Create a Secure Chat Room — MiutChat',
+    description:        'Start a new encrypted, anonymous MiutChat room in seconds. Pick a room code, share it privately, and chat with no accounts and no tracking.',
+    ogTitle:            'Create a Secure Chat Room — MiutChat',
+    ogDescription:      'Start a new encrypted, anonymous chat room. No accounts, no tracking, no digital footprint.',
+    twitterTitle:       'Create a Secure Chat Room — MiutChat',
+    twitterDescription: 'Start a new encrypted, anonymous chat room in seconds.',
+  },
+  'enter.html': {
+    path: '/enter',
+    title:              'Join a Chat Room — MiutChat',
+    description:        'Enter an existing MiutChat room code to join an encrypted, anonymous conversation. No accounts, no tracking.',
+    ogTitle:            'Join a Chat Room — MiutChat',
+    ogDescription:      'Enter a room code to join an encrypted, anonymous MiutChat conversation.',
+    twitterTitle:       'Join a Chat Room — MiutChat',
+    twitterDescription: 'Enter a room code to join an encrypted, anonymous conversation.',
+  },
+};
+
+function applyHeadVariant(rawHtml, variant) {
+  if (!variant) return rawHtml;
+  return rawHtml
+    .replace(/<title>[^<]*<\/title>/,                                  `<title>${variant.title}</title>`)
+    .replace(/(<meta name="description"\s+content=")[^"]*(")/,         `$1${variant.description}$2`)
+    .replace(/(<link rel="canonical"\s+href=")[^"]*(")/,               `$1${BASE_URL}${variant.path}$2`)
+    .replace(/(<meta property="og:url"\s+content=")[^"]*(")/,          `$1${BASE_URL}${variant.path}$2`)
+    .replace(/(<meta property="og:title"\s+content=")[^"]*(")/,        `$1${variant.ogTitle}$2`)
+    .replace(/(<meta property="og:description"\s+content=")[^"]*(")/,  `$1${variant.ogDescription}$2`)
+    .replace(/(<meta name="twitter:title"\s+content=")[^"]*(")/,       `$1${variant.twitterTitle}$2`)
+    .replace(/(<meta name="twitter:description"\s+content=")[^"]*(")/, `$1${variant.twitterDescription}$2`);
 }
-html = html
-  .replace(/<!--[\s\S]*?-->/g,'')
-  .replace(/[ \t]{2,}/g,' ')
-  .replace(/>\s+</g,'><')
-  .trim()+'\n';
-// Stamp version into HTML
-html = html.replace(/<meta name="application-version"[^>]*\/>/,
-  `<meta name="application-version" content="${VERSION}"/>`);
-// Stamp any {{APP_VERSION}} placeholders too (e.g. a visible "vX.Y.Z" label)
-html = html.replace(/\{\{APP_VERSION\}\}/g, VERSION);
-fs.writeFileSync(DIST+'/index.html', html);
-log('  stamp', 'version '+VERSION+' applied to index.html');
+
+for (const [outName, variant] of Object.entries(HEAD_VARIANTS)) {
+  let html = applyHeadVariant(rawIndexHtml, variant);
+  html = html
+    .replace(/href="style\.css"/g,             'href="style.min.css"')
+    .replace(/src="app\.js"/g,                 'src="app.min.js"')
+    .replace(/src="db-manager\.js"/g,          'src="db-manager.min.js"')
+    .replace(/src="sw-bridge\.js"/g,           'src="sw-bridge.min.js"')
+    .replace(/src="placeholder-rotator\.js"/g, 'src="placeholder-rotator.min.js"')
+    .replace(/src="crypto-engine\.js"/g,       'src="crypto-engine.min.js"')
+    .replace(/src="crypto-bridge\.js"/g,       'src="crypto-bridge.min.js"')
+    .replace(/src="security\.js"/g,            'src="security.min.js"');
+
+  if (isProd) {
+    for (const [f, h] of Object.entries(sri)) {
+      const e = f.replace(/\./g,'\\.').replace(/\//g,'\\/');
+      html = html
+        .replace(new RegExp('(src="'+e+'")', 'g'), '$1 integrity="'+h+'" crossorigin="anonymous"')
+        .replace(new RegExp('(href="'+e+'")', 'g'), '$1 integrity="'+h+'" crossorigin="anonymous"');
+    }
+  }
+  html = html
+    .replace(/<!--[\s\S]*?-->/g,'')
+    .replace(/[ \t]{2,}/g,' ')
+    .replace(/>\s+</g,'><')
+    .trim()+'\n';
+  // Stamp version into HTML
+  html = html.replace(/<meta name="application-version"[^>]*\/>/,
+    `<meta name="application-version" content="${VERSION}"/>`);
+  // Stamp any {{APP_VERSION}} placeholders too (e.g. a visible "vX.Y.Z" label)
+  html = html.replace(/\{\{APP_VERSION\}\}/g, VERSION);
+  fs.writeFileSync(DIST+'/'+outName, html);
+  log('  stamp', outName+': version '+VERSION+' applied'+(variant ? ' (dedicated SEO head)' : ''));
+}
 
 log('STATIC', 'copy assets');
 const STATIC = [
@@ -470,6 +518,10 @@ log('  done', nc+' files + icons/ + functions/');
     'about.html':   { loc: '/about.html',   priority: '0.8', changefreq: 'monthly' },
     'privacy.html': { loc: '/privacy.html', priority: '0.7', changefreq: 'monthly' },
     'terms.html':   { loc: '/terms.html',   priority: '0.7', changefreq: 'monthly' },
+    // Clean loc (no .html) — that's the canonical, shareable form; public/_redirects
+    // rewrites it to the .html file actually sitting in dist/ (see the PATCH step above).
+    'create.html':  { loc: '/create',       priority: '0.85', changefreq: 'weekly' },
+    'enter.html':   { loc: '/enter',        priority: '0.85', changefreq: 'weekly' },
   };
   const NEVER_WALK = new Set(['functions', 'icons']); // not page directories
 

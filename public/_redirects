@@ -13,3 +13,11 @@
 /phpmyadmin/*   /api/canary  302
 /phpinfo.php    /api/canary  302
 /server-status  /api/canary  302
+
+# Clean-URL aliases for the dedicated create/join entry pages (see scripts/build.js
+# and src/app/app.js's pathname routing). Status 200 = a REWRITE, not a redirect —
+# the address bar stays at /create or /enter while the matching .html's bytes are
+# served, so relative asset references on that page resolve exactly as they do for
+# /create.html or /enter.html themselves.
+/create  /create.html  200
+/enter   /enter.html   200

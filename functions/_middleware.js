@@ -119,6 +119,7 @@ const API_LIMITS = [
   { p: '/api/usage',          m: 'POST', name: 'usage-w',    burst: 20, perMin: 30 },
   { p: '/api/usage',          m: '*',    name: 'usage-r',    burst: 5,  perMin: 10 },
   { p: '/api/notify',         m: '*',    name: 'notify',      burst: 20, perMin: 30 },
+  { p: '/api/link-preview',   m: '*',    name: 'link-preview', burst: 15, perMin: 20, local: true },   // the handler makes its own DO-backed per-IP check (mirrors rate-limit.js), so this is just the cheap in-memory first line
   { p: '/api/cleanup',        m: '*',    name: 'cleanup',     burst: 45, perMin: 60 },   // admin (Bearer secret). The GitHub Action calls it up to 40x back-to-back per run, so this must stay above that.
   { p: '/api/expire-room',    m: '*',    name: 'expire-room', burst: 5,  perMin: 10 },   // public; each call costs service-account reads
   { p: '/api/canary',         m: '*',    name: 'canary',      burst: 3,  perMin: 6  },   // writes KV (ban list)
