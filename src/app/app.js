@@ -6785,21 +6785,31 @@ function _decryptReveal(root) {
     // reads as a sweep, not random flicker — with a little jitter so it
     // doesn't look mechanically uniform. Whitespace never scrambles: it
     // reveals on step 0, which keeps word-wrapping stable throughout.
-    const revealAt = chars.map((c, i) => /\s/.test(c) ? 0 : 1 + Math.floor((i / len) * STEPS) + ((Math.random() * 2) | 0));
+    // Clamped to STEPS: the last char's "ramp" position (len-1)/len * STEPS
+    // plus jitter can land one step PAST the final tick, which — before this
+    // clamp — left exactly that character stuck on a random glyph forever
+    // (never resolved to the real one, e.g. "hello guys" rendering as
+    // "hello guy\"). Every char must be revealed no later than step STEPS.
+    const revealAt = chars.map((c, i) => /\s/.test(c) ? 0 : Math.min(STEPS, 1 + Math.floor((i / len) * STEPS) + ((Math.random() * 2) | 0)));
     return { node, chars, revealAt };
   });
   root.classList.add('msg-decrypting');
   let step = 0;
   const tick = () => {
     step++;
+    const atEnd = step >= STEPS;
     for (const job of jobs) {
+      // Belt-and-suspenders: on the final tick, write the exact original
+      // string back regardless of the per-char reveal-time math above, so a
+      // message can NEVER end up permanently showing a scrambled glyph.
+      if (atEnd) { job.node.nodeValue = job.chars.join(''); continue; }
       let out = '';
       for (let i = 0; i < job.chars.length; i++) {
         out += step >= job.revealAt[i] ? job.chars[i] : _SCRAMBLE_GLYPHS[(Math.random() * _SCRAMBLE_GLYPHS.length) | 0];
       }
       job.node.nodeValue = out;
     }
-    if (step < STEPS) setTimeout(tick, STEP_MS);
+    if (!atEnd) setTimeout(tick, STEP_MS);
     else root.classList.remove('msg-decrypting');
   };
   tick();
