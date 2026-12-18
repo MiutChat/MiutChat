@@ -29,3 +29,8 @@ id      = "f5973db3a599408ca5dbce63ed19487e"
 name       = "MIUT_RL_DO"
 class_name = "RateLimiter"
 script_name = "miut"
+
+[[durable_objects.bindings]]
+name       = "MIUT_LPC_DO"
+class_name = "LinkPreviewCache"
+script_name = "miut"

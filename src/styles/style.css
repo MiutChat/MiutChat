@@ -425,6 +425,11 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
 .msg-wrapper.sent .msg-inner{align-items:flex-end}
 .msg-sender{font-family:var(--fui);font-size:.6rem;font-weight:700;letter-spacing:1.5px;margin-bottom:4px;padding-left:2px}
 .msg-bubble{padding:10px 14px;border-radius:20px;font-family:var(--fmono),"Apple Color Emoji","Noto Color Emoji","Segoe UI Emoji";font-size:calc(.87rem * var(--text-scale,1));line-height:1.64;word-break:break-word;overflow-wrap:anywhere;letter-spacing:.1px;transition:box-shadow var(--fast) ease,border-color var(--fast) ease}
+/* Decrypt-reveal animation (see _decryptReveal in app.js) — brief glow while
+   scrambled glyphs are resolving into the real text. Box-shadow (not
+   text-shadow) so it reads the same on both sent (dark text on teal) and
+   received (teal-ish text on dark) bubbles. */
+.msg-bubble.msg-decrypting{box-shadow:0 0 0 1px rgba(78,205,196,.55),0 0 12px rgba(78,205,196,.45)}
 .msg-wrapper.deleted .msg-bubble{background:transparent!important;border:1px dashed var(--border);box-shadow:none!important;cursor:default}
 .msg-deleted-text{font-style:italic;color:var(--text3);font-size:.85em}
 .msg-wrapper.sent .msg-bubble{background:linear-gradient(135deg,rgba(78,205,196,.78) 0%,rgba(57,189,180,.78) 100%);color:var(--bg);border-bottom-right-radius:6px;box-shadow:0 2px 14px rgba(78,205,196,.22),inset 0 1px 0 rgba(255,255,255,.18);}

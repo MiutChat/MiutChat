@@ -151,6 +151,42 @@ test('a redirect chain longer than the cap is refused', async () => {
   );
 });
 
+test('tracking params (utm_*, si, fbclid, ...) are stripped before the fetch and the cache key', async () => {
+  const mod = await loadFn('link-preview.js');
+  let fetchedUrl = '';
+  await withFetch(
+    async (url) => { fetchedUrl = String(url); return new Response(htmlPage(), { status: 200, headers: { 'Content-Type': 'text/html' } }); },
+    async () => {
+      const res = await mod.onRequestPost({
+        request: post({ url: 'https://good.example/watch?v=abc&si=TRACKING_TOKEN&utm_source=x' }),
+        env: {},
+      });
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(fetchedUrl, 'https://good.example/watch?v=abc');   // si/utm_source gone, v kept
+      assert.equal(body.url, 'https://good.example/watch?v=abc');
+    },
+  );
+});
+
+test('two links to the same content that differ only by a tracking param share one cache entry', async () => {
+  const mod = await loadFn('link-preview.js');
+  let fetchCalls = 0;
+  const lpc = fakeLpcDo();
+  await withFetch(
+    async () => { fetchCalls++; return new Response(htmlPage({ title: 'Shared Video' }), { status: 200, headers: { 'Content-Type': 'text/html' } }); },
+    async () => {
+      const res1 = await mod.onRequestPost({ request: post({ url: 'https://good.example/shorts/XYZ?si=aaaaaaaa' }), env: { MIUT_LPC_DO: lpc } });
+      assert.equal((await res1.json()).ok, true);
+      const res2 = await mod.onRequestPost({ request: post({ url: 'https://good.example/shorts/XYZ?si=bbbbbbbb' }), env: { MIUT_LPC_DO: lpc } });
+      const body2 = await res2.json();
+      assert.equal(body2.ok, true);
+      assert.equal(body2.title, 'Shared Video');
+      assert.equal(fetchCalls, 1);   // second share token hit the SAME cache entry, no second fetch
+    },
+  );
+});
+
 test('non-HTML responses are rejected', async () => {
   const mod = await loadFn('link-preview.js');
   await withFetch(
@@ -234,4 +270,98 @@ test('malformed JSON body and missing url are rejected cleanly, not with a 5xx',
   assert.equal((await r1.json()).ok, false);
   const r2 = await mod.onRequestPost({ request: post({}), env: {} });
   assert.equal((await r2.json()).ok, false);
+});
+
+// ── Shared cross-user cache (LinkPreviewCache DO) ───────────────────────────
+function fakeLpcDo() {
+  const store = new Map();
+  return {
+    idFromName: n => n,
+    get: id => ({
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.op === 'set') { store.set(id, body.data); return new Response(JSON.stringify({ ok: true })); }
+        const data = store.get(id);
+        return new Response(JSON.stringify(data !== undefined ? { hit: true, data } : { hit: false }));
+      },
+    }),
+    _store: () => {},
+  };
+}
+
+test('a cache hit short-circuits before any outbound fetch or rate-limit check', async () => {
+  const mod = await loadFn('link-preview.js');
+  const lpc = fakeLpcDo();
+  let fetchCalls = 0;
+  // Prime the cache directly, as a prior request's successful fetch would have.
+  const stub = lpc.get(lpc.idFromName('https://good.example/cached'));
+  await stub.fetch('https://do/cache', { method: 'POST', body: JSON.stringify({ op: 'set', data: { ok: true, url: 'https://good.example/cached', title: 'Cached Title', description: '', image: '', siteName: '' } }) });
+
+  await withFetch(
+    async () => { fetchCalls++; return new Response(htmlPage(), { status: 200, headers: { 'Content-Type': 'text/html' } }); },
+    async () => {
+      const res = await mod.onRequestPost({ request: post({ url: 'https://good.example/cached' }), env: { MIUT_LPC_DO: lpc } });
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.title, 'Cached Title');
+      assert.equal(fetchCalls, 0, 'a cache hit must never trigger an outbound fetch to the target site');
+    },
+  );
+});
+
+test('a cache miss falls through to a live fetch and populates the cache for next time', async () => {
+  const mod = await loadFn('link-preview.js');
+  const lpc = fakeLpcDo();
+  await withFetch(
+    async () => new Response(htmlPage({ title: 'Freshly Fetched' }), { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    async () => {
+      const res1 = await mod.onRequestPost({ request: post({ url: 'https://good.example/fresh' }), env: { MIUT_LPC_DO: lpc } });
+      assert.equal((await res1.json()).title, 'Freshly Fetched');
+    },
+  );
+  // Second request — even with fetch now throwing, the cached value from the
+  // first request should answer it, proving the first request wrote the cache.
+  await withFetch(
+    async () => { throw new Error('should not be called — must be served from cache'); },
+    async () => {
+      const res2 = await mod.onRequestPost({ request: post({ url: 'https://good.example/fresh' }), env: { MIUT_LPC_DO: lpc } });
+      const body2 = await res2.json();
+      assert.equal(body2.ok, true);
+      assert.equal(body2.title, 'Freshly Fetched');
+    },
+  );
+});
+
+test('a negative result (e.g. no_metadata) is cached too, so a known-bad link is not retried every render', async () => {
+  const mod = await loadFn('link-preview.js');
+  const lpc = fakeLpcDo();
+  await withFetch(
+    async () => new Response('<html><head></head><body>nothing useful</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    async () => {
+      const res1 = await mod.onRequestPost({ request: post({ url: 'https://good.example/empty' }), env: { MIUT_LPC_DO: lpc } });
+      assert.equal((await res1.json()).ok, false);
+    },
+  );
+  await withFetch(
+    async () => { throw new Error('should not be called — the negative result must be cached'); },
+    async () => {
+      const res2 = await mod.onRequestPost({ request: post({ url: 'https://good.example/empty' }), env: { MIUT_LPC_DO: lpc } });
+      const body2 = await res2.json();
+      assert.equal(body2.ok, false);
+      assert.equal(body2.reason, 'no_metadata');
+    },
+  );
+});
+
+test('the cache is best-effort: if MIUT_LPC_DO throws, the request still succeeds via a live fetch', async () => {
+  const mod = await loadFn('link-preview.js');
+  const brokenLpc = { idFromName: n => n, get: () => ({ fetch: async () => { throw new Error('DO down'); } }) };
+  await withFetch(
+    async () => new Response(htmlPage(), { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    async () => {
+      const res = await mod.onRequestPost({ request: post({ url: 'https://good.example/resilient' }), env: { MIUT_LPC_DO: brokenLpc } });
+      const body = await res.json();
+      assert.equal(body.ok, true);
+    },
+  );
 });

@@ -70,8 +70,64 @@ export class RateLimiter {
   }
 }
 
+// ── LinkPreviewCache ─────────────────────────────────────────────────────────
+// A SECOND, unrelated Durable Object class living in this same worker — it
+// shares nothing with RateLimiter beyond the deployment. Where RateLimiter
+// is one instance per client (idFromName(ip/token)), this is one instance
+// PER DISTINCT URL (idFromName(url) — see functions/api/link-preview.js),
+// so every viewer across every room who hits the same link shares one
+// cached result instead of each triggering their own fetch to the target
+// site. SQLite-backed storage (see the "LinkPreviewCache" migration below)
+// so an entry survives this instance being evicted from memory between
+// requests, not just an in-memory Map like RateLimiter's windows/buckets —
+// a cache that forgot itself every time Cloudflare recycled the instance
+// wouldn't be doing much caching.
+//
+// Negative results (a blocked/unreachable/404 URL) are cached too, but for
+// a much shorter TTL — long enough to stop a single bad link from being
+// retried on every message render for a few minutes, short enough that a
+// merely-transient failure doesn't poison the cache for hours.
+const OK_TTL_MS = 6 * 3600 * 1000;   // 6h — plenty to dedupe a link going around a room
+const FAIL_TTL_MS = 5 * 60 * 1000;   // 5m — just long enough to stop a retry storm
+
+export class LinkPreviewCache {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request) {
+    if (request.method !== 'POST') {
+      return new Response(JSON.stringify({ error: 'method_not_allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
+    }
+    let body;
+    try { body = await request.json(); }
+    catch { return new Response(JSON.stringify({ error: 'bad_request' }), { status: 400, headers: { 'Content-Type': 'application/json' } }); }
+
+    if (body?.op === 'get') return this._get();
+    if (body?.op === 'set') return this._set(body);
+    return new Response(JSON.stringify({ error: 'bad_params' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  async _get() {
+    const entry = await this.storage.get('entry');
+    const ttl = entry && entry.data && entry.data.ok === false ? FAIL_TTL_MS : OK_TTL_MS;
+    if (!entry || Date.now() - entry.at > ttl) {
+      return new Response(JSON.stringify({ hit: false }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ hit: true, data: entry.data }), { headers: { 'Content-Type': 'application/json' } });
+  }
+
+  async _set(body) {
+    if (body.data === undefined) {
+      return new Response(JSON.stringify({ error: 'bad_params' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    }
+    await this.storage.put('entry', { data: body.data, at: Date.now() });
+    return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+  }
+}
+
 export default {
   async fetch() {
-    return new Response('miut: rate-limiter Durable Object worker. POST a Durable Object stub request, see functions/api/rate-limit.js and functions/_middleware.js', { status: 200 });
+    return new Response('miut: rate-limiter + link-preview-cache Durable Object worker. POST a Durable Object stub request, see functions/api/rate-limit.js, functions/api/link-preview.js and functions/_middleware.js', { status: 200 });
   },
 };

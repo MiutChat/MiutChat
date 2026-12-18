@@ -30,16 +30,50 @@
  *    arbitrarily large response in memory) and a request timeout
  *  - only the first MAX_BYTES of HTML are parsed with small, targeted regexes
  *    for <title>/meta tags — no third-party HTML parser, nothing executed
+ *
+ * Shared cross-user cache: the SAME result for a given URL is also cached in
+ * the LinkPreviewCache Durable Object (do/rate-limiter/src/index.js) — one
+ * instance per distinct URL, not per client — so when a link is shared into
+ * several rooms, or the same room is reopened by many people, only the FIRST
+ * person to encounter it triggers an outbound fetch to the target site at
+ * all. Entirely best-effort: a cache miss, a cold instance, or the DO being
+ * unreachable all just fall through to a normal live fetch, same fail-open
+ * philosophy as the rate limiter.
  * ═══════════════════════════════════════════════════════════════════════════════
  */
 
 import { ipToken } from '../_lib/ip-token.js';
 
 const ALLOWED_ORIGINS_DEFAULT = ['https://miutchat.pages.dev'];
-const MAX_BYTES = 200 * 1024;     // plenty for a <head> — real pages put og tags well before this
-const FETCH_TIMEOUT_MS = 6000;
-const MAX_REDIRECTS = 3;
+// 350KB, not 200KB: a plain article's <head> is done in a few KB, but a heavier
+// SPA-style page (YouTube's watch/shorts templates are the known case — they
+// inline a large amount of config/JSON before their og:* tags) can push past
+// 200KB before the tags we actually want ever show up. Capped, not unlimited.
+const MAX_BYTES = 350 * 1024;
+const FETCH_TIMEOUT_MS = 8000;    // a little more headroom to go with the bigger byte cap
+const MAX_REDIRECTS = 5;          // some sites chain a consent/locale redirect on top of the real one — 3 was clipping those
 const LIMIT = { max: 20, windowSec: 60 }; // per-IP; generous for normal chat use, not for a scraping loop
+
+// Tracking-only query params stripped before we fetch OR cache a URL. Two
+// reasons: (1) they're frequently the ONLY difference between two people
+// sharing the exact same link (a YouTube "si=" share token, a utm_* campaign
+// tag), so stripping them means the shared LinkPreviewCache actually gets
+// reused instead of missing on every distinct share token; (2) several of
+// them (Google's "si" in particular) can tip a page into an extra tracking
+// redirect we'd rather not spend a hop on.
+const TRACKING_PARAMS = new Set([
+  'si', 'feature', 'fbclid', 'gclid', 'gclsrc', 'igshid', 'igsh', 'mc_cid', 'mc_eid',
+  'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id',
+  'ref', 'ref_src', 'ref_url', 'spm',
+]);
+
+function stripTrackingParams(u) {
+  let changed = false;
+  for (const key of [...u.searchParams.keys()]) {
+    if (TRACKING_PARAMS.has(key.toLowerCase())) { u.searchParams.delete(key); changed = true; }
+  }
+  return changed;
+}
 
 function getCorsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
@@ -99,6 +133,39 @@ function isSafeUrl(u) {
   return true;
 }
 
+// One LinkPreviewCache Durable Object instance per distinct URL (idFromName
+// keys on the URL string itself, not on the caller) — see the big comment
+// above. Both helpers fail silently: a cache that's down just means every
+// request behaves as if nothing were cached yet, never an error surfaced
+// to the caller.
+async function cacheGet(env, cacheKey) {
+  if (!env.MIUT_LPC_DO) return null;
+  try {
+    const stub = env.MIUT_LPC_DO.get(env.MIUT_LPC_DO.idFromName(cacheKey));
+    const res = await stub.fetch('https://do/cache', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'get' }),
+    });
+    const v = await res.json();
+    return v && v.hit ? v.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function cacheSet(env, cacheKey, data) {
+  if (!env.MIUT_LPC_DO) return;
+  try {
+    const stub = env.MIUT_LPC_DO.get(env.MIUT_LPC_DO.idFromName(cacheKey));
+    await stub.fetch('https://do/cache', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'set', data }),
+    });
+  } catch {
+    // best-effort — a failed write just means the next viewer fetches fresh too
+  }
+}
+
 async function fetchWithTimeout(url, opts, ms) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
@@ -120,7 +187,18 @@ async function safeFetch(startUrl) {
     try {
       res = await fetchWithTimeout(current.toString(), {
         redirect: 'manual',
-        headers: { 'User-Agent': 'MiutChat-LinkPreview/1.0 (+https://miutchat.pages.dev)', 'Accept': 'text/html,*/*;q=0.8' },
+        headers: {
+          'User-Agent': 'MiutChat-LinkPreview/1.0 (+https://miutchat.pages.dev)',
+          'Accept': 'text/html,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          // Google properties (YouTube included) show a cookie-consent interstitial
+          // instead of the real page to a cookie-less request from a non-EU-looking
+          // edge IP. "CONSENT=YES+<any 2-digit number>" is Google's own well-known
+          // bypass for exactly that wall — it's what tells the response to skip the
+          // interstitial, not a tracking cookie of ours. Harmless to send to any
+          // other site; they just ignore a cookie name they don't recognize.
+          'Cookie': 'CONSENT=YES+1',
+        },
       }, FETCH_TIMEOUT_MS);
     } catch (e) {
       return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : 'unreachable' };
@@ -214,6 +292,11 @@ export async function onRequestPost(context) {
   let target;
   try { target = new URL(String(body?.url || '')); } catch { return json({ ok: false, reason: 'bad_url' }, 400); }
   if (!isSafeUrl(target)) return json({ ok: false, reason: 'blocked_host' }, 400);
+  stripTrackingParams(target); // see TRACKING_PARAMS — normalizes BEFORE the cache key is derived below
+
+  const cacheKey = target.toString();
+  const cached = await cacheGet(env, cacheKey);
+  if (cached) return json(cached);
 
   // Same per-IP rate limiter infrastructure as room create/enter — see rate-limit.js.
   if (env.MIUT_RL_DO) {
@@ -234,15 +317,20 @@ export async function onRequestPost(context) {
     } catch { /* fail open — same philosophy as rate-limit.js's own DO calls */ }
   }
 
+  // Every exit from here on is keyed to the TARGET URL, not the caller, so
+  // every one of them — success or failure — is worth caching for the next
+  // viewer who hits the same link.
+  const finish = async (result) => { await cacheSet(env, cacheKey, result); return json(result); };
+
   const fetched = await safeFetch(target);
-  if (!fetched.ok) return json({ ok: false, reason: fetched.reason });
+  if (!fetched.ok) return finish({ ok: false, reason: fetched.reason });
 
   let html;
   try { html = await readCapped(fetched.res, MAX_BYTES); }
-  catch { return json({ ok: false, reason: 'read_failed' }); }
+  catch { return finish({ ok: false, reason: 'read_failed' }); }
 
   const { title, description, image, siteName } = extractPreview(html, fetched.finalUrl);
-  if (!title && !description && !image) return json({ ok: false, reason: 'no_metadata' });
+  if (!title && !description && !image) return finish({ ok: false, reason: 'no_metadata' });
 
-  return json({ ok: true, url: fetched.finalUrl.toString(), title, description, image, siteName });
+  return finish({ ok: true, url: fetched.finalUrl.toString(), title, description, image, siteName });
 }

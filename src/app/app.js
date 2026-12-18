@@ -6029,6 +6029,13 @@ async function _renderMsgImpl(data, docId, insertBeforeEl, renderOpts = {}) {
   }
 
   const isMine = data.senderId === state.me?.id;
+  // "Fresh" = either a message actually arriving live right now (the real-time
+  // docChanges 'added' handler, same flag used for the system-message toast
+  // above) or our own just-sent optimistic bubble (fixed-format 'local_...'
+  // id, minted a few lines up in sendMessage before the Firestore round
+  // trip) — never a history/backfill load, which would otherwise replay the
+  // decrypt animation across an entire reopened room.
+  const isFresh = renderOpts.live === true || (!!docId && String(docId).startsWith('local_'));
 
   if (data.type === 'system') {
     const div = document.createElement('div');
@@ -6215,6 +6222,15 @@ async function _renderMsgImpl(data, docId, insertBeforeEl, renderOpts = {}) {
 
   // Lazy, non-blocking link preview — see _attachLinkPreview() above.
   if (data.type === 'text' && plainText) _attachLinkPreview(wrap, plainText);
+
+  // Decrypt-reveal animation — only for a message that's genuinely new right
+  // now (see isFresh above), and only the text bubble itself (reactions/
+  // timestamp/link-preview card are unaffected, since those are siblings of
+  // .msg-bubble, not descendants of it).
+  if (isFresh && data.type === 'text') {
+    const bubbleEl = wrap.querySelector('.msg-bubble');
+    _decryptReveal(bubbleEl);
+  }
 
   // Wire reply button — supports text and media messages
   wrap.querySelector('.msg-reply-btn:not(.msg-react-btn)')?.addEventListener('click', e => {
@@ -6737,6 +6753,56 @@ function _renderBlocks(escapedText, allowHeadings) {
   }
   flushList(); flushQuote();
   return out.join('\n');
+}
+
+// ── Decrypt reveal animation ─────────────────────────────────────────────────
+// Purely cosmetic, matches the app's "ENCRYPTED · E2E" / terminal aesthetic:
+// a freshly-arrived text bubble briefly shows scrambled glyphs that resolve
+// into the real (already-decrypted) text, left-to-right, instead of just
+// appearing. It never delays or gates the real content — `dec()` has already
+// run by the time this is called, this only re-paints the text nodes that are
+// already sitting in the DOM. Only played for messages that are actually new
+// right now (see the `isFresh` check at each call site) — never replayed for
+// history/backfill, or every room reopen would scramble the whole thread.
+const _SCRAMBLE_GLYPHS = '01!@#$%^&*_-+=<>[]{}/\\|~ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+function _decryptReveal(root) {
+  if (!root) return;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) { if (n.nodeValue && /\S/.test(n.nodeValue)) nodes.push(n); }
+  if (!nodes.length) return;
+  const totalChars = nodes.reduce((s, nd) => s + nd.nodeValue.length, 0);
+  if (totalChars > 1500) return; // an absurdly long message — skip rather than animate for a second+
+  const STEPS = 10, STEP_MS = 32;
+  // Unicode-safe split (Array.from, not raw indexing) so emoji/surrogate
+  // pairs scramble and resolve as single glyphs instead of being torn in half.
+  const jobs = nodes.map(node => {
+    const chars = Array.from(node.nodeValue);
+    const len = chars.length || 1;
+    // Reveal time ramps left-to-right (earlier chars settle sooner) so it
+    // reads as a sweep, not random flicker — with a little jitter so it
+    // doesn't look mechanically uniform. Whitespace never scrambles: it
+    // reveals on step 0, which keeps word-wrapping stable throughout.
+    const revealAt = chars.map((c, i) => /\s/.test(c) ? 0 : 1 + Math.floor((i / len) * STEPS) + ((Math.random() * 2) | 0));
+    return { node, chars, revealAt };
+  });
+  root.classList.add('msg-decrypting');
+  let step = 0;
+  const tick = () => {
+    step++;
+    for (const job of jobs) {
+      let out = '';
+      for (let i = 0; i < job.chars.length; i++) {
+        out += step >= job.revealAt[i] ? job.chars[i] : _SCRAMBLE_GLYPHS[(Math.random() * _SCRAMBLE_GLYPHS.length) | 0];
+      }
+      job.node.nodeValue = out;
+    }
+    if (step < STEPS) setTimeout(tick, STEP_MS);
+    else root.classList.remove('msg-decrypting');
+  };
+  tick();
 }
 
 // ── Link previews ────────────────────────────────────────────────────────────
